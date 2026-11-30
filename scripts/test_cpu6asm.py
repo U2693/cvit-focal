@@ -335,6 +335,17 @@ class EmuTests(unittest.TestCase):
         self.assertIn("6000: 02", out)
         self.assertIn("IPL=0", out)
 
+    def test_load_and_store_map_count_is_encoded_minus_one(self):
+        def prog(a):
+            a.lda_i(0x1617).sta_d(0x4000)
+            a.raw(0x2E, 0x0C, 0x03, 0x40, 0x00)
+            a.raw(0x2E, 0x1C, 0x0B, 0x50, 0x00)
+            a.ldab_i(0x44).stab_d(0x401F)
+            a.raw(0x2E, 0x0C, 0xFB, 0x40, 0x00)
+            a.raw(0x2E, 0x3C, 0xFB, 0x50, 0x02)
+        _, out = self.run_prog(prog, ("--dump", "5000", "3"))
+        self.assertIn("5000: 16 01 44", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)

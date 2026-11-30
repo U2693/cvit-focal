@@ -2709,7 +2709,7 @@ public sealed class Cpu6
             ea = (ushort)(imm + RegPair(r1 >> 1) + ((r2 >> 1) != 0 ? RegPair(r2 >> 1) : 0));
         }
         else { Unknown(); return; }
-        int map = o1 & 7, idx = o1 >> 3, n = (s <= 1) ? (idx == 0 ? 32 : idx) : (s <= 3 ? 1 : 32 - idx), first = (s <= 1) ? 0 : idx;
+        int map = o1 & 7, idx = o1 >> 3, n = (s <= 1) ? (idx + 1) : (s <= 3 ? 1 : 32 - idx), first = (s <= 1) ? 0 : idx;
         for (int i = 0; i < n; i++)
         {
             int slot = map * 32 + ((first + i) & 31);
