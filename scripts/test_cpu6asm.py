@@ -343,6 +343,33 @@ class EmuTests(unittest.TestCase):
         self.assertIn("6000: 02", out)
         self.assertIn("IPL=0", out)
 
+    def test_ram_parity_fault_traps_before_updating_the_destination(self):
+        def prog(a):
+            a.lda_label("abort").raw(0xD7, 0xFE)
+            a.raw(0xA6).ldab_i(0x37).stab_d(0xB001).raw(0x96)  # SEP, write, SOP
+            a.raw(0x86).ldab_d(0xB001).stab_d(0xB003)           # DPE accepts the byte
+            a.raw(0x76).ldab_i(0x53).ldab_d(0xB001)             # EPE traps on the same byte
+            a.stab_d(0xB004)
+            a.ldab_i(0x37).stab_d(0xB001).ldab_d(0xB001).hlt()  # SOP rewrites good parity
+            a.label("abort").stab_d(0xB002).raw(0x0A)
+        regs, out = self.run_prog(prog, ("--dump", "B002", "3"))
+        self.assertEqual(regs["AX"] & 0xFF, 0x37)
+        self.assertIn("B002: 04 37 53", out)
+        self.assertIn("IPL=0", out)
+
+    def test_ram_parity_fault_on_opcode_fetch_resumes_at_the_next_byte(self):
+        def prog(a):
+            a.lda_label("abort").raw(0xD7, 0xFE)
+            a.raw(0xA6).ldab_i(0x01).stab_d(0xB000).raw(0x96)
+            a.ldab_i(0x71).stab_d(0xB001).lda_label("resumed").sta_d(0xB002)
+            a.raw(0x76).jmp_abs(0xB000)
+            a.label("resumed").ldab_i(0x5A).hlt()
+            a.label("abort").stab_d(0xB005).raw(0x0A)
+        regs, out = self.run_prog(prog, ("--dump", "B005", "1"))
+        self.assertEqual(regs["AX"] & 0xFF, 0x5A)
+        self.assertIn("B005: 04", out)
+        self.assertIn("IPL=0", out)
+
     def test_load_and_store_map_count_is_encoded_minus_one(self):
         def prog(a):
             a.lda_i(0x1617).sta_d(0x4000)

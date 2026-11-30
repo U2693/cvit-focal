@@ -1305,6 +1305,9 @@ public sealed class Cpu6
     // Physical memory: 256K address space (18 bits).  RAM occupies [0, RamBytes); physical 0x3F000-0x3FFFF is the
     // I/O + boot-ROM window (logical F000-FFFF under the default map).  Nonexistent memory reads 0xFF.
     readonly byte[] mem = new byte[0x40000];
+    // RAM stores a ninth bit. Track whether it differs from the odd parity of its byte.
+    readonly bool[] evenRamParity = new bool[0x40000];
+    bool writeEvenParity, checkParity;
     public int RamBytes = 0x10000;
     public int SenseSwitches { get; set; }
     public int WatchLo = -1, WatchHi = -1;   // --watch lo hi: log writes to this physical range
@@ -1382,6 +1385,7 @@ public sealed class Cpu6
         op = 0;
         interruptDepth = 0;
         interruptsEnabled = false;
+        writeEvenParity = checkParity = false;
         dmaAddr = 0;
         dmaCount = 0;
         dmaMode = dmaMap = 0;
@@ -1394,16 +1398,20 @@ public sealed class Cpu6
     public void Load(byte[] bytes, ushort address)
     {
         if (address + bytes.Length > 65536) throw new ArgumentException("load does not fit memory");
-        for (int i = 0; i < bytes.Length; i++) { int pa = address + i; mem[pa >= 0xF000 ? 0x30000 | pa : pa] = bytes[i]; }
+        int ramLength = Math.Min(bytes.Length, Math.Max(0, 0xF000 - address));
+        if (ramLength > 0) LoadPhysicalRam(bytes, 0, address, ramLength);
+        for (int i = ramLength; i < bytes.Length; i++) mem[0x30000 | (address + i)] = bytes[i];
     }
 
     public byte[] RestoreOracleState(JsonElement state)
     {
         Array.Clear(mem, 0, mem.Length);
+        Array.Clear(evenRamParity);
         byte[] initPt = InitPageTable(); Array.Copy(initPt, pageTable, initPt.Length);
         terminalInput.Clear(); mux1Input.Clear();
         interruptDepth = 0;
         interruptsEnabled = false;
+        writeEvenParity = checkParity = false;
         flags = 0; ipl = 0; op = 0; mmuMap = 0; MemStatus = 0; Halted = false;
         clockEnabled = false; clockTick = false; clockCycles = 0;
         dmaAddr = dmaCount = 0; dmaMode = dmaMap = 0;
@@ -1520,17 +1528,20 @@ public sealed class Cpu6
         EnsureFloppy();
         if (IsAllZero(floppyImage)) throw new InvalidOperationException("floppy image is blank/all zero; nothing to boot");
         int n = Math.Min(floppyImage.Length, 0x10000 - 0x0100);
-        Buffer.BlockCopy(floppyImage, 0, mem, 0x0100, n);
+        LoadPhysicalRam(floppyImage, 0, 0x0100, n);
         PC = 0x0103;
         Halted = false;
         Console.WriteLine("booted floppy: loaded {0} bytes at 0100, PC=0103", n);
     }
 
-    byte Read8(ushort la)
+    byte Read8(ushort la, bool cpuRead = true)
     {
         int phys = Phys(la);
-        if (phys < 0x3F000) return phys < RamBytes ? mem[phys] : (byte)0xFF;
-        return ReadDev((ushort)phys);
+        if (phys >= 0x3F000) return ReadDev((ushort)phys);
+        if (phys >= RamBytes) return 0xFF;
+        if (cpuRead && checkParity && phys >= 0x100 && evenRamParity[phys])
+            throw new CpuAbort(4);
+        return mem[phys];
     }
     byte ReadDev(ushort a)     // I/O + ROM window: physical 0x3F000-0x3FFFF (address given as F000-FFFF)
     {
@@ -1587,19 +1598,32 @@ public sealed class Cpu6
         }
         return 0xFF;
     }
-    sealed class PageWriteAbort : Exception { }
+    sealed class CpuAbort(byte code) : Exception
+    {
+        public byte Code { get; } = code;
+    }
 
-    void Write8(ushort la, int v, bool trapBadPage = true)
+    void LoadPhysicalRam(byte[] source, int offset, int physical, int count, bool evenParity = false)
+    {
+        Buffer.BlockCopy(source, offset, mem, physical, count);
+        Array.Fill(evenRamParity, evenParity, physical, count);
+    }
+
+    void Write8(ushort la, int v, bool cpuWrite = true)
     {
         byte b = (byte)v;
         int phys = Phys(la);
         if (WatchLo >= 0 && phys >= WatchLo && phys <= WatchHi) Console.Error.WriteLine("WATCH {0:X5} <= {1:X2}  pc={2:X4} (logical {3:X4}) ipl={4:X}", phys, b, curPc, la, ipl);
         if (phys < 0x3F000)
         {
-            if (phys < RamBytes) mem[phys] = b;
+            if (phys < RamBytes)
+            {
+                mem[phys] = b;
+                evenRamParity[phys] = cpuWrite && writeEvenParity;
+            }
             // The bus write precedes the CPU6 bad-page abort.
-            if (trapBadPage && (pageTable[(mmuMap << 5) | (la >> 11)] & 0x80) != 0)
-                throw new PageWriteAbort();
+            if (cpuWrite && (pageTable[(mmuMap << 5) | (la >> 11)] & 0x80) != 0)
+                throw new CpuAbort(2);
             return;
         }
         WriteDev((ushort)phys, b);
@@ -1695,19 +1719,20 @@ public sealed class Cpu6
         }
         ServiceInterrupts();
         if (clockEnabled && ++clockCycles >= ClockPeriod) { clockCycles = 0; clockTick = true; }
-        ushort oldpc = PC; curPc = oldpc; op = Fetch();
-        if (Trace) Console.Error.WriteLine("{0:X4}: {1:X2} {2} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", oldpc, op, FlagString(), RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX));
         try
         {
+            curPc = PC;
+            op = Fetch();
+            if (Trace) Console.Error.WriteLine("{0:X4}: {1:X2} {2} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", curPc, op, FlagString(), RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX));
             if (op < 0x10) Low(); else if (op < 0x20) Branch(); else if (op < 0x30) Misc8(); else if (op < 0x40) Misc16(); else if (op < 0x50) Alu8(); else if (op < 0x60) Alu16(); else if (op == 0x66) Svc(); else if (op == 0x67) MemOp(); else if (op < 0x70) Rt(); else if (op < 0x80) Jump(); else LoadStore();
         }
-        catch (PageWriteAbort)
+        catch (CpuAbort abort)
         {
             if (ipl == 15) Halted = true;
             else
             {
                 EnterInterrupt(15, MachineStatus(HawkDmaInterruptRequested()));
-                Reg(AL, 2);
+                Reg(AL, abort.Code);
             }
         }
     }
@@ -1849,7 +1874,9 @@ public sealed class Cpu6
             //   86 DPE, 96 SOP, A6 SEP (parity modes), B6 ECK, C6 DCK, D6 STR, F7 MVL; 87 97 A7 B7 C7 E7 are illegal.
             switch (op)
             {
-                case 0x86: case 0x96: case 0xA6: return;
+                case 0x86: checkParity = false; return;
+                case 0x96: writeEvenParity = false; return;
+                case 0xA6: writeEvenParity = true; return;
                 case 0xB6: clockEnabled = true; return;
                 case 0xC6: clockEnabled = false; clockTick = false; return;
                 case 0xD6: Str(); return;
@@ -2157,7 +2184,11 @@ public sealed class Cpu6
                     v = (v << 4) | h;
                     digits++;
                 }
-                if (digits > 0) { mem[debugDepositAddr] = (byte)v; debugDepositAddr++; }
+                if (digits > 0)
+                {
+                    mem[debugDepositAddr] = (byte)v;
+                    evenRamParity[debugDepositAddr++] = false;
+                }
                 else DebugOut("?HEX\r\n");
             }
             debugDepositInput.Clear();
@@ -2247,15 +2278,17 @@ public sealed class Cpu6
             ushort entry = (ushort)((data[4] << 8) | data[5]);
             int len = (data[6] << 8) | data[7];
             if (9 + len > data.Length || load + len > RamBytes) { DebugOut("?TOO BIG\r\n"); return; }
-            Buffer.BlockCopy(data, 9, mem, load, len);
+            LoadPhysicalRam(data, 9, load, len);
             Push(RegPair(RT));
             SetRegPair(RT, PC);
             PC = entry;
             return;
         }
         if (0x0100 + data.Length > RamBytes) { DebugOut("?TOO BIG\r\n"); return; }
-        Array.Clear(mem, 0x0100, Math.Min(0x1000, RamBytes - 0x0100));
-        Buffer.BlockCopy(data, 0, mem, 0x0100, data.Length);
+        int clear = Math.Min(0x1000, RamBytes - 0x0100);
+        Array.Clear(mem, 0x0100, clear);
+        Array.Clear(evenRamParity, 0x0100, clear);
+        LoadPhysicalRam(data, 0, 0x0100, data.Length);
         Push(RegPair(RT));
         SetRegPair(RT, PC);
         PC = 0x0100;
@@ -2637,7 +2670,7 @@ public sealed class Cpu6
     void Jump()
     {
         if (op == 0x77 || op == 0x78) { MulDiv(); return; }
-        if (op == 0x76) return;   // EPE: enable parity errors (no parity model)
+        if (op == 0x76) { checkParity = true; return; }
         if (op == 0x7E) { PushBytes(); return; }
         if (op == 0x7F) { PopBytes(); return; }
         ushort n; switch (op & 7) { case 0: n = RegPair(AX); break; case 1: n = Fetch16(); break; case 2: n = Read16(Fetch16()); break; case 3: { sbyte off = unchecked((sbyte)Fetch()); n = (ushort)(PC + off); break; } case 4: { sbyte off = unchecked((sbyte)Fetch()); n = Read16((ushort)(PC + off)); break; } case 5: n = Indexed(2); break; default: Unknown(); return; }
@@ -3258,7 +3291,7 @@ public sealed class Cpu6
             int count = Math.Min(length, 0x800 - (logical & 0x7FF));
             if (physical < 0x100 || physical + count > Math.Min(RamBytes, 0x3F000))
                 throw new InvalidOperationException($"DMA map {dmaMap} addresses unavailable RAM at ${physical:X5}");
-            if (fromDevice) Buffer.BlockCopy(device, deviceOffset, mem, physical, count);
+            if (fromDevice) LoadPhysicalRam(device, deviceOffset, physical, count, writeEvenParity);
             else Buffer.BlockCopy(mem, physical, device, deviceOffset, count);
             dmaAddr = (ushort)(dmaAddr + count);
             dmaCount = (ushort)(dmaCount + count);
@@ -3444,13 +3477,13 @@ public sealed class Cpu6
     string FlagString() { char[] s = new char[] { '-', '-', '-', '-' }; if ((flags & C) != 0) s[0] = 'C'; if ((flags & I) != 0) s[1] = 'I'; if ((flags & N) != 0) s[2] = 'N'; if ((flags & Z) != 0) s[3] = 'Z'; return new string(s); }
     public void DumpMem(ushort a, ushort n) { for (int i = 0; i < n; i += 16) { var sb = new StringBuilder(); sb.Append($"{(ushort)(a + i):X4}:"); for (int j = 0; j < 16 && i + j < n; j++) sb.Append($" {Peek((ushort)(a + i + j)):X2}"); Console.WriteLine(sb.ToString()); } }
     public void PrintRegs() { Console.WriteLine("PC={0:X4} FLAGS={1} IPL={2:X1} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", PC, FlagString(), ipl, RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX)); }
-    public void Dump(ushort a, int len) { for (int i = 0; i < len; i += 16) { Console.Write("{0:X4}: ", (ushort)(a + i)); for (int j = 0; j < 16 && i + j < len; j++) Console.Write("{0:X2} ", Read8((ushort)(a + i + j))); Console.WriteLine(); } }
+    public void Dump(ushort a, int len) { for (int i = 0; i < len; i += 16) { Console.Write("{0:X4}: ", (ushort)(a + i)); for (int j = 0; j < 16 && i + j < len; j++) Console.Write("{0:X2} ", Read8((ushort)(a + i + j), cpuRead: false)); Console.WriteLine(); } }
     public void Modify(ushort a)
     {
         Console.WriteLine("memory modify: hex byte(s), blank=next, -=previous, .=done");
         while (true)
         {
-            Console.Write("{0:X4} {1:X2}: ", a, Read8(a));
+            Console.Write("{0:X4} {1:X2}: ", a, Read8(a, cpuRead: false));
             string line = Console.ReadLine();
             if (line == null) return;
             line = line.Trim();
@@ -3462,14 +3495,14 @@ public sealed class Cpu6
             {
                 int v = Int32.Parse(bytes[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 if (v < 0 || v > 0xFF) throw new ArgumentException("byte out of range: " + bytes[i]);
-                Write8(a, v); a++;
+                Write8(a, v, cpuWrite: false); a++;
             }
         }
     }
     public void SetByName(string name, ushort v) { name = name.ToLowerInvariant(); if (name == "pc") PC = v; else if (name == "ax") SetRegPair(AX, v); else if (name == "bx") SetRegPair(BX, v); else if (name == "rt") SetRegPair(RT, v); else if (name == "dx") SetRegPair(DX, v); else if (name == "ex") SetRegPair(EX, v); else if (name == "sp") SetRegPair(SP, v); else if (name == "gx") SetRegPair(GX, v); else if (name == "hx") SetRegPair(HX, v); else throw new ArgumentException("unknown register " + name); }
     public ushort GetRegPair(int r) { return RegPair(r); }
     public byte Peek(ushort a) { int p = Phys(a); return p >= 0x3F000 ? mem[0x30000 | (p & 0xFFFF)] : p < RamBytes ? mem[p] : (byte)0xFF; }
-    public void Poke(ushort a, byte v) { Write8(a, v, trapBadPage: false); }
+    public void Poke(ushort a, byte v) { Write8(a, v, cpuWrite: false); }
     public string Flags { get { return FlagString(); } }
     public byte Ipl { get { return ipl; } }
     public int TerminalInputCount { get { return terminalInput.Count; } }
