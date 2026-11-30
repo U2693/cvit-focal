@@ -3106,9 +3106,21 @@ public sealed class Cpu6
         int selector = spec >> 4;
         int sourceMode = (spec >> 2) & 3;
         int destMode = spec & 3;
-        if (selector != 0 && selector != 2 && selector != 4 && selector != 5 && selector != 6 && selector != 8 && selector != 9)
+        if (selector != 0 && selector != 1 && selector != 2 && selector != 4 && selector != 5 && selector != 6 && selector != 8 && selector != 9)
         {
             Unknown();
+            return;
+        }
+
+        if (selector == 1)
+        {
+            if (sourceMode == 3 || destMode == 3) { Unknown(); return; }
+            int end = (op == 0x67 ? Reg(AH) : Fetch()) & 0x7F;
+            byte? compareRegisters = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+            ushort first = ExtendedOperandAddress(sourceMode, 0, true, compareRegisters);
+            ushort second = ExtendedOperandAddress(destMode, 0, false, compareRegisters);
+            SetRegPair(HX, PC);
+            CompareTerminatedStrings(first, second, end);
             return;
         }
 
@@ -3179,6 +3191,32 @@ public sealed class Cpu6
             }
             flags = (byte)((flags & (C | I)) | (comparison < 0 ? N : 0) | (comparison == 0 ? Z : 0));
         }
+    }
+
+    static int FoldCenturionCharacter(byte value)
+    {
+        int character = value & 0x7F;
+        return character >= 'a' && character <= 'z' ? character - ('a' - 'A') : character;
+    }
+
+    void CompareTerminatedStrings(ushort source, ushort dest, int terminator)
+    {
+        int comparison = 0;
+        bool ended = false;
+        for (int i = 0; i < 256; i++)
+        {
+            int first = FoldCenturionCharacter(Read8(source++));
+            int second = FoldCenturionCharacter(Read8(dest++));
+            comparison = second - first;
+            if (comparison != 0 || first == terminator)
+            {
+                ended = true;
+                break;
+            }
+        }
+        SetRegPair(DX, source);
+        SetRegPair(EX, dest);
+        flags = (byte)((flags & C) | (comparison < 0 ? N : 0) | (comparison == 0 ? Z : 0) | (ended ? 0 : I));
     }
 
     void ConvertExecutable(ushort baseAddress, ushort source)

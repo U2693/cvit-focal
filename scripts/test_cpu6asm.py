@@ -252,6 +252,18 @@ class EmuTests(unittest.TestCase):
         self.assertIn("FLAGS=-IN-", out)
         self.assertIn("4000: 21 80 00 00", out)
 
+    def test_compare_strings_folds_letters_and_stops_at_terminator(self):
+        def prog(a):
+            a.lda_i(0x21E7).raw(0x06, 0x02, 0x67, 0x10).u16("first").u16("second").hlt()
+            a.label("first").raw(0xE1, ord('!'), ord('X'))
+            a.label("second").raw(0xC1, 0xA1, ord('Y'))
+        asm = Asm(0x100)
+        prog(asm)
+        regs, flags = self.regs(prog)
+        self.assertEqual(regs["AX"], 0x21E7)
+        self.assertEqual((regs["DX"], regs["EX"]), (asm.labels["first"] + 2, asm.labels["second"] + 2))
+        self.assertEqual(flags, "C--Z")
+
     def test_and_blocks_combines_bytes_and_preserves_link_and_fault(self):
         def prog(a):
             a.lda_i(0x80AA).sta_d(0x3000).lda_i(0x1234).xay().xaz()
