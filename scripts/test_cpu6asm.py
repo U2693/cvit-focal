@@ -124,13 +124,14 @@ class AsmTests(unittest.TestCase):
 @unittest.skipUnless(shutil.which("dotnet"), "dotnet not available")
 class EmuTests(unittest.TestCase):
     @staticmethod
-    def run_prog(build, extra=()):
-        a = Asm(0x100); build(a); a.hlt()
+    def run_prog(build, extra=(), address=0x100):
+        a = Asm(address); build(a); a.hlt()
         with tempfile.NamedTemporaryFile(suffix=".bin", delete=False) as f:
             f.write(a.bytes())
         env = dict(os.environ, DOTNET_ROLL_FORWARD="Major")
-        out = subprocess.run(["dotnet", "run", "--project", str(ROOT), "--", "--load", f.name, "0100",
-                              "--pc", "0100", "--run", "--regs", "--max", "1000", *extra],
+        addr = f"{address:04X}"
+        out = subprocess.run(["dotnet", "run", "--project", str(ROOT), "--", "--load", f.name, addr,
+                              "--pc", addr, "--run", "--regs", "--max", "1000", *extra],
                              capture_output=True, text=True, env=env).stdout
         os.unlink(f.name)
         regs = dict(re.findall(r"\b([A-Z]{2})=([0-9A-F]{4})", out))
@@ -185,6 +186,16 @@ class EmuTests(unittest.TestCase):
         off, _ = self.regs(prog, ("--sense", "0"))
         on, _ = self.regs(prog, ("--sense", "A"))
         self.assertEqual((off["AX"], on["AX"]), (1, 0))
+
+    def test_interlevel_registers_bypass_page_zero_mapping(self):
+        def prog(a):
+            a.ldab_i(0x16).stab_d(0xB020).ldab_i(0).stab_d(0xB021)
+            a.lda_i(0x1234).raw(0xD7, 0x64)
+            a.raw(0x2E, 0x2C, 0, 0xB0, 0x20).raw(0xE6, 0x64).xay()
+            a.lda_i(0x5678).raw(0xD7, 0x64)
+            a.raw(0x2E, 0x2C, 0, 0xB0, 0x21).raw(0xE6, 0x64)
+        regs, _ = self.run_prog(prog, address=0x2000)
+        self.assertEqual((regs["DX"], regs["AX"]), (0x1234, 0x5678))
 
     def test_mul_reg_reg_even_dst(self):          # MUL B,A: B*A -> A,B
         r, _ = self.regs(lambda a: a.lda_i(0x3003).ldb_i(6).mulu("B", "A"))

@@ -1797,10 +1797,18 @@ public sealed class Cpu6
         }
     }
     ushort InterLevelAddr(int level, int reg) { return (ushort)((level << 4) | (reg & 14)); }
-    ushort InterLevelPairAddr(int level, int pair) { return InterLevelAddr(level, pair << 1); }
-    ushort ReadInterLevelWord(int level, int reg) { ushort a = InterLevelAddr(level, reg); return (ushort)((Read8(a) << 8) | Read8((ushort)(a + 1))); }
-    ushort ReadInterLevelPair(int level, int pair) { ushort a = InterLevelPairAddr(level, pair); return (ushort)((Read8(a) << 8) | Read8((ushort)(a + 1))); }
-    void WriteInterLevelWord(int level, int reg, int v) { ushort a = InterLevelAddr(level, reg); Write8(a, v >> 8); Write8((ushort)(a + 1), v); }
+    ushort ReadInterLevelWord(int level, int reg)
+    {
+        int address = InterLevelAddr(level, reg);
+        return (ushort)((mem[address] << 8) | mem[address + 1]);
+    }
+    ushort ReadInterLevelPair(int level, int pair) => ReadInterLevelWord(level, pair << 1);
+    void WriteInterLevelWord(int level, int reg, int value)
+    {
+        int address = InterLevelAddr(level, reg);
+        mem[address] = (byte)(value >> 8);
+        mem[address + 1] = (byte)value;
+    }
     void InterLevelStore()
     {
         byte e = Fetch();
