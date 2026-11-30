@@ -519,6 +519,12 @@ public sealed class Tui
             inst = "MEMCPY";
             args = "AL+1,[EX],[DX]";
         }
+        else if (op == 0x6E || op == 0x6F)
+        {
+            bytes += $" {b1:X2} {b2:X2}";
+            inst = op == 0x6E ? "LST" : "SST";
+            args = $"[{(b1 << 8) | b2:X4}]";
+        }
         else if (op < 0x70)
         {
             var a = AddrArg(pc, 2, op & 7, out int len);
@@ -1767,8 +1773,13 @@ public sealed class Cpu6
         return (byte)((ipl << 4) | 4 | validPageBit | (dmaInterrupt ? 8 : 0));
     }
 
-    byte ContextLowByte() =>
-        (byte)(mmuMap | ((flags & C) << 4) | ((flags & (N | Z)) << 5) | ((flags & I) << 2));
+    byte ConditionByte() =>
+        (byte)(((flags & C) << 4) | ((flags & (N | Z)) << 5) | ((flags & I) << 2));
+
+    byte ContextLowByte() => (byte)(mmuMap | ConditionByte());
+
+    void LoadConditionByte(int value) =>
+        flags = (byte)(((value >> 4) & C) | ((value >> 5) & (N | Z)) | ((value >> 2) & I));
 
     void SaveInterruptContext()
     {
@@ -1778,7 +1789,7 @@ public sealed class Cpu6
     void RestoreInterruptContext()
     {
         int context = RegPair(GX);
-        flags = (byte)(((context >> 4) & C) | ((context >> 5) & (N | Z)) | ((context >> 2) & I));
+        LoadConditionByte(context);
         mmuMap = context & 7;
         PC = RegPair(HX);
     }
@@ -1965,7 +1976,20 @@ public sealed class Cpu6
             else { SetRegPair(j >> 1, (ushort)((ReadDev(a) << 8) | ReadDev((ushort)(a + 1)))); Flag16(RegPair(j >> 1), false, 0); }
         }
     }
-    void Rt() { ushort a = Addr(2, op & 7); if ((op & 8) != 0) Write16(a, RegPair(RT)); else SetRegPair(RT, Read16(a)); Flag16(RegPair(RT), false, 0); }
+    void Rt()
+    {
+        if (op >= 0x6E)
+        {
+            ushort address = Fetch16();
+            if (op == 0x6E) LoadConditionByte(Read8(address));
+            else Write8(address, ConditionByte() | (~SenseSwitches & 15));
+            return;
+        }
+        ushort a = Addr(2, op & 7);
+        if ((op & 8) != 0) Write16(a, RegPair(RT));
+        else SetRegPair(RT, Read16(a));
+        Flag16(RegPair(RT), false, 0);
+    }
     void Svc()
     {
         byte svc = Fetch();

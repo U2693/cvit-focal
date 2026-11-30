@@ -292,6 +292,15 @@ class EmuTests(unittest.TestCase):
         self.assertIn("4010: 12", out)
         self.assertIn("FLAGS=-I-Z", out)
 
+    def test_load_and_store_cpu6_status_use_one_byte(self):
+        def prog(a):
+            a.lda_i(0xAFFF).sta_d(0x3000).lda_i(0xABCD).ldb_i(0x1234)
+            a.raw(0x6E).u16(0x3000).raw(0x6F).u16(0x3001)
+        regs, out = self.run_prog(prog, ("--sense", "A", "--dump", "3000", "3"))
+        self.assertEqual((regs["AX"], regs["BX"], regs["RT"]), (0xABCD, 0x1234, 0))
+        self.assertIn("FLAGS=-I-Z", out)
+        self.assertIn("3000: AF A5 00", out)
+
     def test_branch_on_front_panel_switch(self):
         def prog(a):
             a.lda_i(0).raw(0x1B, 0x03).lda_i(1)
