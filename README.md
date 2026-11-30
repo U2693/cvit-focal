@@ -73,7 +73,7 @@ The CATALOG member in the image is the worked example: a user program whose only
 
 ## Also in this repo
 
-- **biscvit**, the emulator: a C# terminal UI emulator and monitor for the CPU6. Options include --load, --pc, --sp, --boot-rom, --type, --trace, --hawk / --hawk0 / --hawk1, --floppy, --bare-metal, --run, --max. Devices: MUX console at F200/F201, MUX1 at F208/F209, Hawk registers at F140-F148.
+- **biscvit**, the emulator: a C# terminal UI emulator and monitor for the CPU6. Options include --load, --pc, --sp, --boot-rom, --type, --trace, --hawk / --hawk0 / --hawk1, --floppy, --bare-metal, --run, --max. Devices: MUX console at F200/F201, MUX1 at F202/F203, Hawk registers at F140-F148.
 - **cvit OS**, the earlier COMMAND-style system for the Hawk disk (the `]` prompt). See docs/cvit.md.
 
 ## Docs

@@ -15,6 +15,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
@@ -63,6 +64,12 @@ public static class BiscvitProgram
                 else if (a == "--regs") printRegs = true;
                 else if (a == "--watch" && i + 2 < args.Length) { cpu.WatchLo = Hex16(args[++i]); cpu.WatchHi = Hex16(args[++i]); }
                 else if (a == "--ram-kb" && i + 1 < args.Length) cpu.RamBytes = int.Parse(args[++i]) * 1024;
+                else if (a == "--sense" && i + 1 < args.Length)
+                {
+                    ushort sense = Hex16(args[++i]);
+                    if (sense > 15) throw new ArgumentException("--sense expects a hexadecimal mask from 0 to F");
+                    cpu.SenseSwitches = sense;
+                }
                 else if (a == "--dump") { dumps.Add((Hex16(args[++i]), Hex16(args[++i]))); }
                 else if (a == "--max" && i + 1 < args.Length) maxSteps = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else throw new ArgumentException("bad argument: " + a);
@@ -77,6 +84,7 @@ public static class BiscvitProgram
     static void Usage()
     {
         Console.WriteLine("usage: biscvit [--oracle-server] [--load file addr] [--pc addr] [--sp addr] [--boot-rom file] [--type text] [--trace] [--floppy-trace] [--ffc-linear-experimental] [--floppy image] [--hawk image|--hawk0 image] [--hawk1 image] [--boot-floppy] [--halt] [--run] [--regs] [--watch lo hi] [--ram-kb n] [--dump addr len] [--max n] [--bare-metal]");
+        Console.WriteLine("       front panel: --sense 0..F (hexadecimal switch mask)");
         Console.WriteLine("       floppy geometry: --floppy-sector-size n --floppy-sectors-per-track n --floppy-heads n --floppy-tracks n");
         Console.WriteLine("       Hawk geometry: --hawk-sector-size n --hawk-sector-stride n --hawk-sectors-per-track n --hawk-heads n --hawk-image-offset n");
         Console.WriteLine("TUI keys: terminal focus is normally console; F12 toggles MUX1 focus/overlay; F1 run/pause, F2 step, F3 100 steps, F4 clear HALT, F5 reset CPU, F6 breakpoint, F10 quit");
@@ -398,7 +406,7 @@ public sealed class Tui
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.BackgroundColor = ConsoleColor.DarkBlue;
-        Put(x, y, BoxTitle(" MUX1 MMIO F208/F209 - F12 closes ", width));
+        Put(x, y, BoxTitle(" MUX1 MMIO F202/F203 - F12 closes ", width));
         string[] lines = mux1Term.ToString().Replace("\r", "").Split('\n');
         int body = height - 1;
         int start = Math.Max(0, lines.Length - body);
@@ -510,6 +518,12 @@ public sealed class Tui
             bytes += $" {b1:X2} {b2:X2}";
             inst = "MEMCPY";
             args = "AL+1,[EX],[DX]";
+        }
+        else if (op == 0x6E || op == 0x6F)
+        {
+            bytes += $" {b1:X2} {b2:X2}";
+            inst = op == 0x6E ? "LST" : "SST";
+            args = $"[{(b1 << 8) | b2:X4}]";
         }
         else if (op < 0x70)
         {
@@ -678,7 +692,7 @@ public sealed class Tui
         string[] lines = new string[]
         {
             $"Terminal F201  inq {cpu.TerminalInputCount}  out {term.Length} chars",
-            $"MUX1 F208/F209 inq {cpu.Mux1InputCount}  out {mux1Term.Length} chars  {(mux1Visible ? "focus" : "idle")}",
+            $"MUX1 F202/F203 inq {cpu.Mux1InputCount}  out {mux1Term.Length} chars  {(mux1Visible ? "focus" : "idle")}",
             $"Floppy F140    {(cpu.FloppyMounted ? "mounted" : "not mounted")}",
             $"  cmd {cpu.FloppyCommand:X2}  status {cpu.FloppyStatus:X2}  unit {cpu.FloppyUnit:X2}",
             $"  track {cpu.FloppyTrack:D2}  sector {cpu.FloppySector:D2}  head {cpu.FloppyHead:D1}  size {cpu.FloppySectorSize}",
@@ -1298,12 +1312,18 @@ public sealed class Cpu6
     // Physical memory: 256K address space (18 bits).  RAM occupies [0, RamBytes); physical 0x3F000-0x3FFFF is the
     // I/O + boot-ROM window (logical F000-FFFF under the default map).  Nonexistent memory reads 0xFF.
     readonly byte[] mem = new byte[0x40000];
+    // RAM stores a ninth bit. Track whether it differs from the odd parity of its byte.
+    readonly bool[] evenRamParity = new bool[0x40000];
+    bool writeEvenParity, checkParity;
     public int RamBytes = 0x10000;
+    public int SenseSwitches { get; set; }
     public int WatchLo = -1, WatchHi = -1;   // --watch lo hi: log writes to this physical range
     ushort curPc;
     public byte MemStatus;                    // MSR: bit 7 is returned in the top bit of page-table reads (not driven yet)
     int mmuMap;                               // active page-table map (0 = system); changed by JSYS/RSYS (not modelled yet)
-    int Phys(ushort a) { return ((pageTable[(mmuMap << 5) | (a >> 11)] & 0x7F) << 11) | (a & 0x7FF); }
+    int Phys(ushort address) => Phys(address, mmuMap);
+    int Phys(ushort address, int map) =>
+        ((pageTable[(map << 5) | (address >> 11)] & 0x7F) << 11) | (address & 0x7FF);
     public int Translate(ushort a) { return Phys(a); }
     readonly Queue<byte> terminalInput = new Queue<byte>();
     readonly Queue<byte> mux1Input = new Queue<byte>();
@@ -1324,9 +1344,11 @@ public sealed class Cpu6
     int cedDisplayTerminal;
     int currentCvitDevice;
     string currentCvitPrefix = "/SYSTEM";
-    readonly Stack<InterruptFrame> interruptStack = new Stack<InterruptFrame>();
+    int interruptDepth;
+    bool interruptsEnabled;
     ushort dmaAddr, dmaCount;
-    byte dmaMode;
+    byte dmaMode, dmaMap;
+    bool dmaEnabled, hawkInterruptEnabled, hawkInterruptPending;
     byte floppyCommand, floppyStatus = 1, floppyUnit, floppyTrack, floppySector, floppyHead;
     byte ffcCommand, ffcStatus = 1, ffcResult;
     byte hawkUnit, hawkWriteMask, hawkCommand, hawkStatus, hawkDriveStatus = 0x3F;
@@ -1334,7 +1356,8 @@ public sealed class Cpu6
     byte[] ffcCommandBuffer = new byte[0];
     byte[] floppyImage, hawkImage;
     readonly byte[][] hawkImages = new byte[2][];
-    bool muxInterruptEnabled;
+    bool muxInterruptEnabled, muxInterruptPending;
+    int muxInterruptLevel, muxTransmitPending;
     string floppyPath, hawkPath;
     readonly string[] hawkPaths = new string[2];
     CvitFileSystem cvitFs;
@@ -1358,14 +1381,6 @@ public sealed class Cpu6
     public event Action<char> TerminalOutput;
     public event Action<char> Mux1Output;
 
-    struct InterruptFrame
-    {
-        public byte Ipl;
-        public ushort Pc;
-        public byte Flags;
-        public InterruptFrame(byte ipl, ushort pc, byte flags) { Ipl = ipl; Pc = pc; Flags = flags; }
-    }
-
     public Cpu6() { Reset(); }
     public void ClearHalt() { Halted = false; }
     public void Reset() { Reset(0x0100); }
@@ -1375,11 +1390,14 @@ public sealed class Cpu6
         flags = 0;
         ipl = 0;
         op = 0;
-        interruptStack.Clear();
+        interruptDepth = 0;
+        interruptsEnabled = false;
+        writeEvenParity = checkParity = false;
         dmaAddr = 0;
         dmaCount = 0;
-        dmaMode = 0;
-        muxInterruptEnabled = false;
+        dmaMode = dmaMap = 0;
+        dmaEnabled = hawkInterruptEnabled = hawkInterruptPending = false;
+        ResetMux();
         PC = pc;
         SetRegPair(SP, 0xFFFE);
         Halted = false;
@@ -1387,17 +1405,25 @@ public sealed class Cpu6
     public void Load(byte[] bytes, ushort address)
     {
         if (address + bytes.Length > 65536) throw new ArgumentException("load does not fit memory");
-        for (int i = 0; i < bytes.Length; i++) { int pa = address + i; mem[pa >= 0xF000 ? 0x30000 | pa : pa] = bytes[i]; }
+        int ramLength = Math.Min(bytes.Length, Math.Max(0, 0xF000 - address));
+        if (ramLength > 0) LoadPhysicalRam(bytes, 0, address, ramLength);
+        for (int i = ramLength; i < bytes.Length; i++) mem[0x30000 | (address + i)] = bytes[i];
     }
 
     public byte[] RestoreOracleState(JsonElement state)
     {
         Array.Clear(mem, 0, mem.Length);
+        Array.Clear(evenRamParity);
         byte[] initPt = InitPageTable(); Array.Copy(initPt, pageTable, initPt.Length);
-        terminalInput.Clear(); mux1Input.Clear(); interruptStack.Clear();
+        terminalInput.Clear(); mux1Input.Clear();
+        interruptDepth = 0;
+        interruptsEnabled = false;
+        writeEvenParity = checkParity = false;
         flags = 0; ipl = 0; op = 0; mmuMap = 0; MemStatus = 0; Halted = false;
         clockEnabled = false; clockTick = false; clockCycles = 0;
-        dmaAddr = dmaCount = 0; dmaMode = 0; muxInterruptEnabled = false;
+        dmaAddr = dmaCount = 0; dmaMode = dmaMap = 0;
+        dmaEnabled = hawkInterruptEnabled = hawkInterruptPending = false;
+        ResetMux();
         PC = 0;
         RamBytes = Math.Max(RamBytes, 0x10000);
         if (state.ValueKind == JsonValueKind.Undefined || state.ValueKind == JsonValueKind.Null) return (byte[])mem.Clone();
@@ -1509,50 +1535,122 @@ public sealed class Cpu6
         EnsureFloppy();
         if (IsAllZero(floppyImage)) throw new InvalidOperationException("floppy image is blank/all zero; nothing to boot");
         int n = Math.Min(floppyImage.Length, 0x10000 - 0x0100);
-        Buffer.BlockCopy(floppyImage, 0, mem, 0x0100, n);
+        LoadPhysicalRam(floppyImage, 0, 0x0100, n);
         PC = 0x0103;
         Halted = false;
         Console.WriteLine("booted floppy: loaded {0} bytes at 0100, PC=0103", n);
     }
 
-    byte Read8(ushort la)
+    byte Read8(ushort la, bool cpuRead = true)
     {
         int phys = Phys(la);
-        if (phys < 0x3F000) return phys < RamBytes ? mem[phys] : (byte)0xFF;
-        return ReadDev((ushort)phys);
+        if (phys >= 0x3F000) return ReadDev((ushort)phys);
+        if (phys >= RamBytes) return 0xFF;
+        if (cpuRead && checkParity && phys >= 0x100 && evenRamParity[phys])
+            throw new CpuAbort(4);
+        return mem[phys];
     }
     byte ReadDev(ushort a)     // I/O + ROM window: physical 0x3F000-0x3FFFF (address given as F000-FFFF)
     {
-        if (a == 0xF200) return (byte)(0x02 | (terminalInput.Count != 0 ? 0x01 : 0x00)); // MUX0 status: RX ready bit0, TX ready bit1
-        if (a == 0xF201)
+        // Attached terminals assert CTS (bit 5). Idle UARTs keep TX ready.
+        if (a >= 0xF200 && a <= 0xF207)
         {
-            if (terminalInput.Count != 0) return terminalInput.Dequeue();
-            return 0;
+            int port = (a - 0xF200) >> 1;
+            Queue<byte> input = port == 0 ? terminalInput : port == 1 ? mux1Input : null;
+            if ((a & 1) == 0)
+            {
+                if (muxTransmitPending != 0) RefreshMuxInterrupt();
+                return (byte)(0x02 | (input != null ? 0x20 : 0) | (input?.Count > 0 ? 1 : 0));
+            }
+            return ReadMuxInput(input);
         }
-        if (a == 0xF208) return (byte)(0x02 | (mux1Input.Count != 0 ? 0x01 : 0x00)); // MUX1 status
-        if (a == 0xF209)
-        {
-            if (mux1Input.Count != 0) return mux1Input.Dequeue();
-            return 0;
-        }
-        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) return ReadHawkReg(a);
+        if (a == 0xF20F) return ReadMuxCause();
+        if (a >= 0xF208 && a <= 0xF20E) return 0;
+        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF14F) return ReadHawkReg(a);
         if (a >= 0xF140 && a <= 0xF145) return ReadFloppyReg(a);
         if (a == 0xF800) return ffcResult;
         if (a == 0xF801) return ffcStatus;
         return mem[0x30000 | a];
     }
-    void Write8(ushort la, int v)
+    byte ReadMuxInput(Queue<byte> input)
+    {
+        byte value = input != null && input.TryDequeue(out byte next) ? next : (byte)0;
+        RefreshMuxInterrupt();
+        return value;
+    }
+    void RefreshMuxInterrupt()
+    {
+        muxInterruptPending = muxTransmitPending != 0 ||
+            terminalInput.Count != 0 || mux1Input.Count != 0;
+    }
+    void ResetMux()
+    {
+        muxInterruptEnabled = false;
+        muxInterruptLevel = muxTransmitPending = 0;
+        RefreshMuxInterrupt();
+    }
+    byte ReadMuxCause()
+    {
+        if (!muxInterruptPending) return 0xFF;
+        muxInterruptPending = false;
+        if (terminalInput.Count != 0) return 0;
+        if (mux1Input.Count != 0) return 2;
+        for (int port = 0; port < 4; port++)
+        {
+            int bit = 1 << port;
+            if ((muxTransmitPending & bit) == 0) continue;
+            muxTransmitPending &= ~bit;
+            RefreshMuxInterrupt();
+            return (byte)(port * 2 + 1);
+        }
+        return 0xFF;
+    }
+    sealed class CpuAbort(byte code) : Exception
+    {
+        public byte Code { get; } = code;
+    }
+
+    void LoadPhysicalRam(byte[] source, int offset, int physical, int count, bool evenParity = false)
+    {
+        Buffer.BlockCopy(source, offset, mem, physical, count);
+        Array.Fill(evenRamParity, evenParity, physical, count);
+    }
+
+    void Write8(ushort la, int v, bool cpuWrite = true)
     {
         byte b = (byte)v;
         int phys = Phys(la);
         if (WatchLo >= 0 && phys >= WatchLo && phys <= WatchHi) Console.Error.WriteLine("WATCH {0:X5} <= {1:X2}  pc={2:X4} (logical {3:X4}) ipl={4:X}", phys, b, curPc, la, ipl);
-        if (phys < 0x3F000) { if (phys < RamBytes) mem[phys] = b; return; }
+        if (phys < 0x3F000)
+        {
+            if (phys < RamBytes)
+            {
+                mem[phys] = b;
+                evenRamParity[phys] = cpuWrite && writeEvenParity;
+            }
+            // The bus write precedes the CPU6 bad-page abort.
+            if (cpuWrite && (pageTable[(mmuMap << 5) | (la >> 11)] & 0x80) != 0)
+                throw new CpuAbort(2);
+            return;
+        }
         WriteDev((ushort)phys, b);
     }
     void WriteDev(ushort a, byte b)
     {
-        if (a == 0xF200 || a == 0xF208) return; // MUX control/config
-        if (a == 0xF20A || a == 0xF20E) { muxInterruptEnabled = b != 0; mem[0x30000 | a] = b; return; } // MUX interrupt-ish enables used by WIPL
+        if (a >= 0xF200 && a <= 0xF20F)
+        {
+            switch (a)
+            {
+                case 0xF20A: muxInterruptLevel = b & 15; break;
+                case 0xF20C: muxTransmitPending |= b & 15; RefreshMuxInterrupt(); break;
+                case 0xF20D: muxInterruptEnabled = false; break;
+                case 0xF20E: muxInterruptEnabled = true; break;
+                case 0xF20F: ResetMux(); break;
+            }
+            if (a >= 0xF208 || (a & 1) == 0) return;
+            muxTransmitPending |= 1 << ((a - 0xF200) >> 1);
+            RefreshMuxInterrupt();
+        }
         if (a == 0xF201)
         {
             var h = TerminalOutput;
@@ -1568,13 +1666,13 @@ public sealed class Cpu6
             }
             return;
         }
-        if (a == 0xF209)
+        if (a == 0xF203)
         {
             var h = Mux1Output;
             if (h != null) h((char)b);
             return;
         }
-        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) { WriteHawkReg(a, b); return; }
+        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF14F) { WriteHawkReg(a, b); return; }
         if (a >= 0xF140 && a <= 0xF145) { WriteFloppyReg(a, b); return; }
         if (a == 0xF800) { WriteFfcCommand(b); return; }
         mem[0x30000 | a] = b;
@@ -1628,26 +1726,72 @@ public sealed class Cpu6
         }
         ServiceInterrupts();
         if (clockEnabled && ++clockCycles >= ClockPeriod) { clockCycles = 0; clockTick = true; }
-        ushort oldpc = PC; curPc = oldpc; op = Fetch();
-        if (Trace) Console.Error.WriteLine("{0:X4}: {1:X2} {2} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", oldpc, op, FlagString(), RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX));
-        if (op < 0x10) Low(); else if (op < 0x20) Branch(); else if (op < 0x30) Misc8(); else if (op < 0x40) Misc16(); else if (op < 0x50) Alu8(); else if (op < 0x60) Alu16(); else if (op == 0x66) Svc(); else if (op == 0x67) MemOp(); else if (op < 0x70) Rt(); else if (op < 0x80) Jump(); else LoadStore();
+        try
+        {
+            curPc = PC;
+            op = Fetch();
+            if (Trace) Console.Error.WriteLine("{0:X4}: {1:X2} {2} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", curPc, op, FlagString(), RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX));
+            if (op < 0x10) Low(); else if (op < 0x20) Branch(); else if (op < 0x30) Misc8(); else if (op < 0x40) Misc16(); else if (op < 0x50) Alu8(); else if (op < 0x60) Alu16(); else if (op == 0x66) Svc(); else if (op == 0x67) MemOp(); else if (op < 0x70) Rt(); else if (op < 0x80) Jump(); else LoadStore();
+        }
+        catch (CpuAbort abort)
+        {
+            if (ipl == 15) Halted = true;
+            else
+            {
+                EnterInterrupt(15, MachineStatus(HawkDmaInterruptRequested()));
+                Reg(AL, abort.Code);
+            }
+        }
     }
 
     void ServiceInterrupts()
     {
-        if ((flags & I) == 0) return;
-        // Centurion MUX input is observed in WIPL as a level-6 interrupt.  The
-        // boot code installs the level's entry PC in interlevel register P/HX
-        // via SAR 6,P and then polls LAR 6,A for the character deposited by
-        // the interrupt routine.
-        if (!muxInterruptEnabled || terminalInput.Count == 0 || ipl >= 6) return;
-        ushort vector = ReadInterLevelPair(6, HX);
-        if (vector == 0 || ReadInterLevelPair(6, AX) != 0) return;
-        interruptStack.Push(new InterruptFrame(ipl, PC, flags));
-        ipl = 6;
-        PC = vector;
-        flags = (byte)(flags & unchecked((byte)~I));
+        if (!interruptsEnabled) return;
+        bool disk = HawkDmaInterruptRequested();
+        bool mux = muxInterruptPending && muxInterruptEnabled && muxInterruptLevel > ipl;
+        if (!disk && !mux) return;
+
+        EnterInterrupt(mux ? muxInterruptLevel : 2, MachineStatus(disk));
+    }
+
+    void EnterInterrupt(int level, byte machineStatus)
+    {
+        SaveInterruptContext();
+        ipl = (byte)level;
+        ushort context = RegPair(GX);
+        SetRegPair(GX, (ushort)((machineStatus << 8) | (context & 0xFF)));
+        RestoreInterruptContext();
+        interruptDepth++;
         Halted = false;
+    }
+    bool HawkDmaInterruptRequested() =>
+        hawkInterruptPending && hawkInterruptEnabled && dmaEnabled && dmaMode == 0 && ipl < 2;
+
+    byte MachineStatus(bool dmaInterrupt)
+    {
+        int validPageBit = (pageTable[(mmuMap << 5) | (PC >> 11)] & 0x80) == 0 ? 1 : 0;
+        return (byte)((ipl << 4) | 4 | validPageBit | (dmaInterrupt ? 8 : 0));
+    }
+
+    byte ConditionByte() =>
+        (byte)(((flags & C) << 4) | ((flags & (N | Z)) << 5) | ((flags & I) << 2));
+
+    byte ContextLowByte() => (byte)(mmuMap | ConditionByte());
+
+    void LoadConditionByte(int value) =>
+        flags = (byte)(((value >> 4) & C) | ((value >> 5) & (N | Z)) | ((value >> 2) & I));
+
+    void SaveInterruptContext()
+    {
+        SetRegPair(GX, (ushort)((RegPair(GX) & 0xFF00) | ContextLowByte()));
+        SetRegPair(HX, PC);
+    }
+    void RestoreInterruptContext()
+    {
+        int context = RegPair(GX);
+        LoadConditionByte(context);
+        mmuMap = context & 7;
+        PC = RegPair(HX);
     }
 
     void Low()
@@ -1659,17 +1803,15 @@ public sealed class Cpu6
             // fault/flag, and link.  Our storage names remain Z/N/I/C, so SF/RF
             // operate on I rather than N, while SL/RL operate on carry/link.
             case 0x02: flags |= I; break; case 0x03: flags &= unchecked((byte)~I); break;
-            // Meisaka's UMCPU6 core leaves EI/DI as no-ops in its deterministic
-            // instruction path; interrupt delivery is outside this core step.
-            case 0x04: break; case 0x05: break;
+            case 0x04: interruptsEnabled = true; break;
+            case 0x05: interruptsEnabled = false; break;
             case 0x06: flags |= C; break; case 0x07: flags &= unchecked((byte)~C); break;
             case 0x08: flags = (byte)(flags ^ C); break;
             case 0x09: PC = RegPair(RT); SetRegPair(RT, Pop()); break;
-            case 0x0A: ReturnInterrupt(restoreFlags: true); break;
-            case 0x0B: ReturnInterrupt(restoreFlags: false); break;
+            case 0x0A: ReturnInterrupt(); break;
             case 0x0D: SetRegPair(RT, PC); break;
             case 0x0E: break;
-            case 0x0F: ReturnInterrupt(restoreFlags: true); break;
+            case 0x0F: ReturnSvc(); break;
             default: Unknown(); break;
         }
     }
@@ -1687,22 +1829,21 @@ public sealed class Cpu6
             case 7: t = (flags & N) == 0; break; // BP: branch on plus
             case 8: t = (flags & (N | Z)) == 0; break; // BGZ: not minus and not zero
             case 9: t = (flags & (N | Z)) != 0; break; // BLE: less-or-equal zero
-            case 14: t = (flags & I) != 0; break;
+            case 10: case 11: case 12: case 13: t = (SenseSwitches & (1 << ((op & 15) - 10))) != 0; break;
+            case 14: t = interruptsEnabled; break;
             case 15: t = clockTick; clockTick = false; break; // BCK: branch if the clock ticked (and consume the tick)
             default: t = false; break;
         }
         sbyte off = unchecked((sbyte)Fetch()); if (t) PC = (ushort)(PC + off);
     }
 
-    void ReturnInterrupt(bool restoreFlags)
+    void ReturnInterrupt()
     {
-        if (op == 0x0F) { ReturnSvc(); return; }
-        if (interruptStack.Count == 0) { if (op == 0x0F) ipl = 15; return; }
-        InterruptFrame f = interruptStack.Pop();
-        PC = f.Pc;
-        ipl = f.Ipl;
-        if (restoreFlags) flags = f.Flags;
-        else flags |= I;
+        int previousLevel = RegPair(GX) >> 12;
+        SaveInterruptContext();
+        ipl = (byte)previousLevel;
+        RestoreInterruptContext();
+        if (interruptDepth > 0) interruptDepth--;
     }
     ushort Indexed(int size)
     {
@@ -1745,7 +1886,9 @@ public sealed class Cpu6
             //   86 DPE, 96 SOP, A6 SEP (parity modes), B6 ECK, C6 DCK, D6 STR, F7 MVL; 87 97 A7 B7 C7 E7 are illegal.
             switch (op)
             {
-                case 0x86: case 0x96: case 0xA6: return;
+                case 0x86: checkParity = false; return;
+                case 0x96: writeEvenParity = false; return;
+                case 0xA6: writeEvenParity = true; return;
                 case 0xB6: clockEnabled = true; return;
                 case 0xC6: clockEnabled = false; clockTick = false; return;
                 case 0xD6: Str(); return;
@@ -1753,13 +1896,50 @@ public sealed class Cpu6
                 default: Unknown(); return;
             }
         }
-        int m = op & 15; bool b = (op & 0x40) != 0; ushort a; switch (op & 0x30) { case 0x00: a = Addr(1, m); Reg(b ? BL : AL, Read8(a)); Flag8(Reg(b ? BL : AL), false, 0); break; case 0x10: a = Addr(2, m); SetRegPair(b ? BX : AX, Read16(a)); Flag16(RegPair(b ? BX : AX), false, 0); break; case 0x20: a = Addr(1, m); Write8(a, Reg(b ? BL : AL)); break; case 0x30: a = Addr(2, m); Write16(a, RegPair(b ? BX : AX)); break; }
+        int mode = op & 15;
+        int byteRegister = (op & 0x40) != 0 ? BL : AL;
+        int wordRegister = byteRegister >> 1;
+        switch (op & 0x30)
+        {
+            case 0x00:
+                Reg(byteRegister, Read8(Addr(1, mode)));
+                Flag8(Reg(byteRegister), false, 0);
+                break;
+            case 0x10:
+                SetRegPair(wordRegister, Read16(Addr(2, mode)));
+                Flag16(RegPair(wordRegister), false, 0);
+                break;
+            case 0x20:
+            {
+                ushort address = Addr(1, mode);
+                byte value = Reg(byteRegister);
+                Write8(address, value);
+                Flag8(value, false, 0);
+                break;
+            }
+            case 0x30:
+            {
+                ushort address = Addr(2, mode);
+                ushort value = RegPair(wordRegister);
+                Write16(address, value);
+                Flag16(value, false, 0);
+                break;
+            }
+        }
     }
     ushort InterLevelAddr(int level, int reg) { return (ushort)((level << 4) | (reg & 14)); }
-    ushort InterLevelPairAddr(int level, int pair) { return InterLevelAddr(level, pair << 1); }
-    ushort ReadInterLevelWord(int level, int reg) { ushort a = InterLevelAddr(level, reg); return (ushort)((Read8(a) << 8) | Read8((ushort)(a + 1))); }
-    ushort ReadInterLevelPair(int level, int pair) { ushort a = InterLevelPairAddr(level, pair); return (ushort)((Read8(a) << 8) | Read8((ushort)(a + 1))); }
-    void WriteInterLevelWord(int level, int reg, int v) { ushort a = InterLevelAddr(level, reg); Write8(a, v >> 8); Write8((ushort)(a + 1), v); }
+    ushort ReadInterLevelWord(int level, int reg)
+    {
+        int address = InterLevelAddr(level, reg);
+        return (ushort)((mem[address] << 8) | mem[address + 1]);
+    }
+    ushort ReadInterLevelPair(int level, int pair) => ReadInterLevelWord(level, pair << 1);
+    void WriteInterLevelWord(int level, int reg, int value)
+    {
+        int address = InterLevelAddr(level, reg);
+        mem[address] = (byte)(value >> 8);
+        mem[address + 1] = (byte)value;
+    }
     void InterLevelStore()
     {
         byte e = Fetch();
@@ -1772,8 +1952,9 @@ public sealed class Cpu6
         int level = e >> 4, reg = e & 15;
         // Compatibility path for code that polls IL6(A) before it has enabled
         // the real interrupt path.
-        if (e == 0x60 && ReadInterLevelPair(6, AX) == 0 && terminalInput.Count != 0 && ((flags & I) == 0 || ReadInterLevelPair(6, HX) == 0))
-            WriteInterLevelWord(6, AX, terminalInput.Dequeue());
+        if (e == 0x60 && ReadInterLevelPair(6, AX) == 0 && terminalInput.Count != 0 &&
+            (!interruptsEnabled || ReadInterLevelPair(6, HX) == 0))
+            WriteInterLevelWord(6, AX, ReadMuxInput(terminalInput));
         SetRegPair(AX, ReadInterLevelWord(level, reg));
         Flag16(RegPair(AX), false, 0);
     }
@@ -1795,29 +1976,50 @@ public sealed class Cpu6
             else { SetRegPair(j >> 1, (ushort)((ReadDev(a) << 8) | ReadDev((ushort)(a + 1)))); Flag16(RegPair(j >> 1), false, 0); }
         }
     }
-    void Rt() { ushort a = Addr(2, op & 7); if ((op & 8) != 0) Write16(a, RegPair(RT)); else SetRegPair(RT, Read16(a)); Flag16(RegPair(RT), false, 0); }
+    void Rt()
+    {
+        if (op >= 0x6E)
+        {
+            ushort address = Fetch16();
+            if (op == 0x6E) LoadConditionByte(Read8(address));
+            else Write8(address, ConditionByte() | (~SenseSwitches & 15));
+            return;
+        }
+        ushort a = Addr(2, op & 7);
+        if ((op & 8) != 0) Write16(a, RegPair(RT));
+        else SetRegPair(RT, Read16(a));
+        Flag16(RegPair(RT), false, 0);
+    }
     void Svc()
     {
         byte svc = Fetch();
-        if (svc == 0x40 && !BareMetal) { CvitConsoleSvc(); return; }
-        if (svc == 0x41) { DebugRegs(); return; }
-        if (svc == 0x42) { DebugDump(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x43) { DebugDisasm(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x44) { StartDebugDeposit(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x50) { StartCed(); return; }
-        if (svc == 0x51) { TypeSystemMember(); return; }
-        if (svc == 0x52 && !BareMetal) { CatalogSystem(); return; }
-        if (svc == 0x53) { PrintCvitStatus(); return; }
-        if (svc == 0x54) { StartKeyTrace(); return; }
-        if (svc == 0x55) { PrefixCommand(); return; }
-        if (svc == 0x56 && !BareMetal) { RunSystemMember(); return; }
-        if (svc == 0x57 && !BareMetal) { FocalLoad(); return; }
-        if (svc == 0x58 && !BareMetal) { FocalSave(); return; }
-        if (svc == 0x59) { PrintCvitPanel(); return; }
-        // Real SVC/JSYS (CenturionJS op_JSYS, wiki "JSYS"): push page-table map, IPL, X, then the argument; X <- PC;
-        // select map 0 and enter the system call handler at 0x0100.  RSV (0x0F) undoes it.
-        PushB((byte)mmuMap); PushB(ipl); Push(RegPair(RT)); SetRegPair(RT, PC); PushB(svc);
-        mmuMap = 0; jsysDepth++;
+        if (!BareMetal)
+        {
+            if (svc == 0x40) { CvitConsoleSvc(); return; }
+            if (svc == 0x41) { DebugRegs(); return; }
+            if (svc == 0x42) { DebugDump(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x43) { DebugDisasm(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x44) { StartDebugDeposit(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x50) { StartCed(); return; }
+            if (svc == 0x51) { TypeSystemMember(); return; }
+            if (svc == 0x52) { CatalogSystem(); return; }
+            if (svc == 0x53) { PrintCvitStatus(); return; }
+            if (svc == 0x54) { StartKeyTrace(); return; }
+            if (svc == 0x55) { PrefixCommand(); return; }
+            if (svc == 0x56) { RunSystemMember(); return; }
+            if (svc == 0x57) { FocalLoad(); return; }
+            if (svc == 0x58) { FocalSave(); return; }
+            if (svc == 0x59) { PrintCvitPanel(); return; }
+        }
+
+        // The caller's stack holds the argument, X and a packed context word.
+        PushB(ContextLowByte());
+        PushB(MachineStatus(HawkDmaInterruptRequested()));
+        Push(RegPair(RT));
+        SetRegPair(RT, PC);
+        PushB(svc);
+        flags = 0;
+        mmuMap = 0;
         PC = 0x0100;
     }
     string ReadCvitMemoryString(ushort p, int max = 256)
@@ -1915,20 +2117,24 @@ public sealed class Cpu6
         }
         Unknown();
     }
-    int jsysDepth;
     void PushB(byte v) { ushort sp = (ushort)(RegPair(SP) - 1); Write8(sp, v); SetRegPair(SP, sp); }
     byte PopB() { ushort sp = RegPair(SP); byte v = Read8(sp); SetRegPair(SP, (ushort)(sp + 1)); return v; }
     void ReturnSvc()
     {
-        PopB();                                   // the argument byte
-        ushort newX = Pop(); byte newIpl = PopB(); byte newMap = PopB();
-        PC = RegPair(RT); SetRegPair(RT, newX);
-        ipl = (byte)(newIpl & 15); mmuMap = newMap & 7; if (jsysDepth > 0) jsysDepth--;
+        SetRegPair(HX, PC);
+        PopB(); // Skip the argument.
+        ushort callerX = Pop();
+        byte callerStatus = PopB();
+        byte callerContext = PopB();
+        PC = RegPair(RT);
+        SetRegPair(RT, callerX);
+        ipl = (byte)(callerStatus >> 4);
+        mmuMap = callerContext & 7;
     }
     void DebugOut(string s) { foreach (char ch in s) Write8(0xF201, ch); }
     void CedDisplayOut(string s)
     {
-        ushort port = cedDisplayTerminal == 1 ? (ushort)0xF209 : (ushort)0xF201;
+        ushort port = cedDisplayTerminal == 1 ? (ushort)0xF203 : (ushort)0xF201;
         foreach (char ch in s) Write8(port, ch);
     }
     ushort ReadDebugAddress(ushort defaultAddr)
@@ -2003,7 +2209,11 @@ public sealed class Cpu6
                     v = (v << 4) | h;
                     digits++;
                 }
-                if (digits > 0) { mem[debugDepositAddr] = (byte)v; debugDepositAddr++; }
+                if (digits > 0)
+                {
+                    mem[debugDepositAddr] = (byte)v;
+                    evenRamParity[debugDepositAddr++] = false;
+                }
                 else DebugOut("?HEX\r\n");
             }
             debugDepositInput.Clear();
@@ -2093,15 +2303,17 @@ public sealed class Cpu6
             ushort entry = (ushort)((data[4] << 8) | data[5]);
             int len = (data[6] << 8) | data[7];
             if (9 + len > data.Length || load + len > RamBytes) { DebugOut("?TOO BIG\r\n"); return; }
-            Buffer.BlockCopy(data, 9, mem, load, len);
+            LoadPhysicalRam(data, 9, load, len);
             Push(RegPair(RT));
             SetRegPair(RT, PC);
             PC = entry;
             return;
         }
         if (0x0100 + data.Length > RamBytes) { DebugOut("?TOO BIG\r\n"); return; }
-        Array.Clear(mem, 0x0100, Math.Min(0x1000, RamBytes - 0x0100));
-        Buffer.BlockCopy(data, 0, mem, 0x0100, data.Length);
+        int clear = Math.Min(0x1000, RamBytes - 0x0100);
+        Array.Clear(mem, 0x0100, clear);
+        Array.Clear(evenRamParity, 0x0100, clear);
+        LoadPhysicalRam(data, 0, 0x0100, data.Length);
         Push(RegPair(RT));
         SetRegPair(RT, PC);
         PC = 0x0100;
@@ -2483,7 +2695,7 @@ public sealed class Cpu6
     void Jump()
     {
         if (op == 0x77 || op == 0x78) { MulDiv(); return; }
-        if (op == 0x76) return;   // EPE: enable parity errors (no parity model)
+        if (op == 0x76) { checkParity = true; return; }
         if (op == 0x7E) { PushBytes(); return; }
         if (op == 0x7F) { PopBytes(); return; }
         ushort n; switch (op & 7) { case 0: n = RegPair(AX); break; case 1: n = Fetch16(); break; case 2: n = Read16(Fetch16()); break; case 3: { sbyte off = unchecked((sbyte)Fetch()); n = (ushort)(PC + off); break; } case 4: { sbyte off = unchecked((sbyte)Fetch()); n = Read16((ushort)(PC + off)); break; } case 5: n = Indexed(2); break; default: Unknown(); return; }
@@ -2523,13 +2735,13 @@ public sealed class Cpu6
         else { ushort d = Fetch16(); a = (ushort)(RegPair(l) + d); }
         Write16(a, RegPair(r));
     }
-    // MVL (0xF7): copy A+1 bytes from [B] to [Y]; afterwards B and Y have advanced and A = FFFF.
-    // The count convention (A = length-1) and the final register values are inferred, not verified.
+    // MVL (0xF7): copy A+1 bytes from [B] to [Y] and save the next PC in P.
     void Mvl()
     {
-        int n = RegPair(AX) + 1; ushort src = RegPair(BX), dst = RegPair(DX);
-        for (int i = 0; i < n; i++) Write8((ushort)(dst + i), Read8((ushort)(src + i)));
-        SetRegPair(BX, (ushort)(src + n)); SetRegPair(DX, (ushort)(dst + n)); SetRegPair(AX, 0xFFFF);
+        int length = RegPair(AX) + 1;
+        ushort source = RegPair(BX), dest = RegPair(DX);
+        SetRegPair(HX, PC);
+        for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
     }
     // 0x2E PageTable (MMU page file) instructions: 2E ssssmmnn, per the Centurion wiki (OpC_20-2F).
     // Page tables are stored (8 maps x 32 one-byte entries) but address translation is not modelled yet.
@@ -2555,7 +2767,7 @@ public sealed class Cpu6
             ea = (ushort)(imm + RegPair(r1 >> 1) + ((r2 >> 1) != 0 ? RegPair(r2 >> 1) : 0));
         }
         else { Unknown(); return; }
-        int map = o1 & 7, idx = o1 >> 3, n = (s <= 1) ? (idx == 0 ? 32 : idx) : (s <= 3 ? 1 : 32 - idx), first = (s <= 1) ? 0 : idx;
+        int map = o1 & 7, idx = o1 >> 3, n = (s <= 1) ? (idx + 1) : (s <= 3 ? 1 : 32 - idx), first = (s <= 1) ? 0 : idx;
         for (int i = 0; i < n; i++)
         {
             int slot = map * 32 + ((first + i) & 31);
@@ -2564,8 +2776,21 @@ public sealed class Cpu6
     }
     void Misc8()
     {
-        int r = AL, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x22) { Reg(enc >> 4, enc & 15); Flag8(enc & 15, false, 0); return; } else if (op == 0x20 || op == 0x21 || (op >= 0x24 && op <= 0x27)) { r = enc >> 4; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 4; }
-        switch (op) { case 0x20: while (count-- > 0) Inc8(r); break; case 0x21: while (count-- > 0) Dec8(r); break; case 0x22: Reg(r, 0); Flag8(0, false, 0); break; case 0x23: Reg(r, ~Reg(r)); Flag8(Reg(r), false, 0); break; case 0x24: while (count-- > 0) ShiftLeftNoFault8(r); break; case 0x25: while (count-- > 0) ShiftLeftFault8(r); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: Inc8(AL); break; case 0x29: Dec8(AL); break; case 0x2A: Reg(AL, 0); Flag8(0, false, 0); break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Shr8(AL); break; case 0x2D: Shl8(AL); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
+        int r = AL, count = 1;
+        if ((op & 8) == 0)
+        {
+            byte enc = Fetch();
+            r = enc >> 4;
+            int value = enc & 15;
+            if (op == 0x22)
+            {
+                Reg(r, value);
+                flags = (byte)(value == 0 ? Z : 0);
+                return;
+            }
+            count = value + 1;
+        }
+        switch (op) { case 0x20: AdjustByteRegister(r, count); break; case 0x21: AdjustByteRegister(r, -count); break; case 0x23: Reg(r, Invert(Reg(r), 8, count - 1)); break; case 0x24: Reg(r, ShiftRightArithmetic(Reg(r), 8, count)); break; case 0x25: Reg(r, ShiftLeft(Reg(r), 8, count)); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: AdjustByteRegister(AL, 1); break; case 0x29: AdjustByteRegister(AL, -1); break; case 0x2A: Reg(AL, 0); flags = Z; break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Reg(AL, ShiftRightArithmetic(Reg(AL), 8, 1)); break; case 0x2D: Reg(AL, ShiftLeft(Reg(AL), 8, 1)); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
     }
     // INR/DCR/CLR/IVR/SRR/SLR/RRR/RLR (0x30-0x37) with an odd register nibble operate on a memory word:
     //   3x 1c aaaa      op [aaaa]            (nibble 1 = "A" slot = direct address)
@@ -2575,17 +2800,26 @@ public sealed class Cpu6
     {
         int pair = ((enc >> 4) & 14) >> 1;
         ushort ea = pair == 0 ? Fetch16() : (ushort)(RegPair(pair) + (short)Fetch16());
-        int n = (op == 0x32 || op == 0x33) ? 1 : (enc & 15) + 1;
+        if (op == 0x32)
+        {
+            int value = enc & 15;
+            // CLR reads the destination and writes the low byte first.
+            _ = Read16(ea);
+            Write8((ushort)(ea + 1), value);
+            Write8(ea, 0);
+            flags = (byte)(value == 0 ? Z : 0);
+            return;
+        }
+        int n = (enc & 15) + 1;
         ushort save = RegPair(AX);
         SetRegPair(AX, Read16(ea));
         switch (op)
         {
-            case 0x30: while (n-- > 0) Inc16(AX); break;
-            case 0x31: while (n-- > 0) Dec16(AX); break;
-            case 0x32: SetRegPair(AX, 0); Flag16(0, false, 0); break;
-            case 0x33: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break;
-            case 0x34: while (n-- > 0) Shr16(AX); break;
-            case 0x35: while (n-- > 0) Shl16(AX); break;
+            case 0x30: AdjustWordRegister(AX, n); break;
+            case 0x31: AdjustWordRegister(AX, -n); break;
+            case 0x33: SetRegPair(AX, (ushort)Invert(RegPair(AX), 16, enc & 15)); break;
+            case 0x34: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, n)); break;
+            case 0x35: SetRegPair(AX, (ushort)ShiftLeft(RegPair(AX), 16, n)); break;
             case 0x36: while (n-- > 0) Rrc16(AX); break;
             case 0x37: while (n-- > 0) Rlc16(AX); break;
         }
@@ -2594,8 +2828,22 @@ public sealed class Cpu6
     }
     void Misc16()
     {
-        int r = AX, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 0x10) != 0 && op <= 0x37) { MemRc(enc); return; } if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x32) { SetRegPair((enc >> 4) >> 1, (ushort)(enc & 15)); Flag16(enc & 15, false, 0); return; } else if (op == 0x33) r = (enc >> 4) >> 1; else if (op == 0x30 || op == 0x31 || (op >= 0x34 && op <= 0x37)) { r = (enc >> 4) >> 1; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 5; }
-        switch (op) { case 0x30: while (count-- > 0) Inc16(r); break; case 0x31: while (count-- > 0) Dec16(r); break; case 0x32: SetRegPair(r, 0); Flag16(0, false, 0); break; case 0x33: SetRegPair(r, (ushort)~RegPair(r)); Flag16(RegPair(r), false, 0); break; case 0x34: while (count-- > 0) ShiftLeftNoFault16(r); break; case 0x35: while (count-- > 0) ShiftLeftFault16(r); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: Inc16(AX); break; case 0x39: Dec16(AX); break; case 0x3A: SetRegPair(AX, 0); Flag16(0, false, 0); break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: Shr16(AX); break; case 0x3D: Shl16(AX); break; case 0x3E: Inc16(RT); break; case 0x3F: Dec16(RT); break; }
+        int r = AX, count = 1;
+        if ((op & 8) == 0)
+        {
+            byte enc = Fetch();
+            if ((enc & 0x10) != 0) { MemRc(enc); return; }
+            r = enc >> 5;
+            int value = enc & 15;
+            if (op == 0x32)
+            {
+                SetRegPair(r, (ushort)value);
+                flags = (byte)(value == 0 ? Z : 0);
+                return;
+            }
+            count = value + 1;
+        }
+        switch (op) { case 0x30: AdjustWordRegister(r, count); break; case 0x31: AdjustWordRegister(r, -count); break; case 0x33: SetRegPair(r, (ushort)Invert(RegPair(r), 16, count - 1)); break; case 0x34: SetRegPair(r, (ushort)ShiftRightArithmetic(RegPair(r), 16, count)); break; case 0x35: SetRegPair(r, (ushort)ShiftLeft(RegPair(r), 16, count)); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: AdjustWordRegister(AX, 1); break; case 0x39: AdjustWordRegister(AX, -1); break; case 0x3A: SetRegPair(AX, 0); flags = Z; break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, 1)); break; case 0x3D: SetRegPair(AX, (ushort)ShiftLeft(RegPair(AX), 16, 1)); break; case 0x3E: AdjustWordRegister(RT, 1); break; case 0x3F: AdjustWordRegister(RT, -1); break; }
     }
     void Alu8()
     {
@@ -2640,8 +2888,22 @@ public sealed class Cpu6
         ushort result;
         switch (op & 7)
         {
-            case 0: { int r = dst + src; result = (ushort)r; SetRegPair(d, result); Flag16(r, true, r > 0xFFFF ? 1 : 0); break; }
-            case 1: { int r = src - dst; result = (ushort)r; SetRegPair(d, result); Flag16(r, true, r >= 0 ? 1 : 0); break; } // dst = src - dst; L set when no borrow
+            case 0:
+            {
+                int r = dst + src;
+                SetRegPair(d, (ushort)r);
+                Flag16(r, true, r & 0x10000);
+                SetArithmeticFault(~(src ^ dst) & (src ^ r), 0x8000);
+                break;
+            }
+            case 1:
+            {
+                int r = src - dst;
+                SetRegPair(d, (ushort)r);
+                Flag16(r, true, r >= 0 ? 1 : 0);
+                SetArithmeticFault((src ^ dst) & (src ^ r), 0x8000);
+                break;
+            }
             case 2: result = (ushort)(dst & src); SetRegPair(d, result); Flag16(result, false, 0); break;
             case 3: result = (ushort)(dst | src); SetRegPair(d, result); Flag16(result, false, 0); break;
             case 4: result = (ushort)(dst ^ src); SetRegPair(d, result); Flag16(result, false, 0); break;
@@ -2649,7 +2911,7 @@ public sealed class Cpu6
             default: Unknown(); break;
         }
     }
-    ushort ExtendedOperandAddress(int mode)
+    ushort ExtendedOperandAddress(int mode, int length, bool first, byte? sharedRegisters)
     {
         switch (mode & 3)
         {
@@ -2661,104 +2923,416 @@ public sealed class Cpu6
                 int disp = (regs & 0x10) != 0 ? Fetch16() : unchecked((sbyte)Fetch());
                 return (ushort)(disp + RegPair(r1) + (r2 == AX ? 0 : RegPair(r2)));
             }
-            case 2: return RegPair((Fetch() & 15) >> 1);
-            case 3: return PC;
+            case 2:
+            {
+                byte registers = sharedRegisters ?? Fetch();
+                int register = first ? registers >> 4 : registers & 15;
+                if ((register & 1) != 0) Unknown();
+                return RegPair(register >> 1);
+            }
+            case 3:
+            {
+                ushort address = PC;
+                PC += (ushort)length;
+                return address;
+            }
             default: return 0;
         }
     }
 
-    int ReadBigInt(ushort a, int bytes)
+    void BigNumberArithmetic(ushort source, int sourceLength, ushort dest, int destLength,
+                             bool subtract, bool store, bool zeroDestination)
     {
-        if (bytes <= 0) bytes = 2;
-        int v = 0;
-        for (int i = 0; i < bytes; i++) v = (v << 8) | Read8((ushort)(a + i));
-        int signBit = 1 << Math.Min(30, bytes * 8 - 1);
-        if (bytes < 4 && (v & signBit) != 0) v -= 1 << (bytes * 8);
-        return v;
+        int width = Math.Max(sourceLength, destLength);
+        int sourceByte = 0, destByte = 0, result = 0, destSignExtension = 0;
+        int sourceMask = subtract ? 0xFF : 0;
+        int carry = subtract ? 1 : 0;
+        bool overflow = false, zero = true;
+        // The original instruction reads and writes from the low byte up.
+        // This matters when a destination byte aliases an unread source byte.
+        for (int i = 1; i <= width; i++)
+        {
+            int sourceIndex = sourceLength - i;
+            int destIndex = destLength - i;
+            sourceByte = sourceIndex >= 0 ? Read8((ushort)(source + sourceIndex))
+                : ((sourceByte & 0x80) != 0 ? 0xFF : 0);
+            destByte = destIndex >= 0 ? Read8((ushort)(dest + destIndex))
+                : ((destByte & 0x80) != 0 ? 0xFF : 0);
+            if (zeroDestination) destByte = 0;
+
+            int sum = destByte + (sourceByte ^ sourceMask) + carry;
+            result = sum & 0xFF;
+            carry = sum >> 8;
+            zero &= result == 0;
+            if (store && destIndex >= 0) Write8((ushort)(dest + destIndex), result);
+            if (destIndex == 0) destSignExtension = (result & 0x80) != 0 ? 0xFF : 0;
+            if (destIndex < 0 && result != destSignExtension) overflow = true;
+        }
+
+        overflow |= (~(sourceByte ^ sourceMask ^ destByte) & (destByte ^ result) & 0x80) != 0;
+        flags = (byte)((carry != 0 ? C : 0) | (overflow ? I : 0)
+            | ((result & 0x80) != 0 ? N : 0) | (zero ? Z : 0));
     }
 
     void BigNum()
     {
+        byte lengths = Fetch();
         byte spec = Fetch();
         int selector = spec >> 4, m = (spec >> 2) & 3, n = spec & 3;
-        ushort op1 = ExtendedOperandAddress(m), op2 = ExtendedOperandAddress(n);
+        int sourceLength = (lengths >> 4) + 1;
+        int destLength = (lengths & 15) + 1;
+        int firstLength = selector == 8 || selector == 9 ? Reg(AL) + 1 : sourceLength;
+        byte? registers = m == 2 && n == 2 ? Fetch() : null;
+        ushort op1 = ExtendedOperandAddress(m, firstLength, true, registers);
+        ushort op2 = ExtendedOperandAddress(n, destLength, false, registers);
+        if (selector <= 4) // A, S, C, ZAD and ZSU
+        {
+            SetRegPair(HX, PC);
+            BigNumberArithmetic(op1, sourceLength, op2, destLength,
+                subtract: selector == 1 || selector == 2 || selector == 4,
+                store: selector != 2, zeroDestination: selector >= 3);
+            return;
+        }
+        if (selector >= 5 && selector <= 7) // M, D, DRM
+        {
+            SetRegPair(HX, PC);
+            MultiplyOrDivideBigNumber(selector, op1, sourceLength, op2, destLength);
+            return;
+        }
         if (selector == 8) // CTB/IBASECONV: base string to big number.
         {
-            int b = (Read8(op1) & 0x7F) + 2;
-            if (b < 2 || b > 36) b = 10;
-            int value = 0;
-            ushort p = (ushort)(op1 + 1);
-            while (p != 0)
-            {
-                int ch = Read8(p) & 0x7F;
-                int digit = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'A' && ch <= 'Z' ? ch - 'A' + 10 : -1;
-                if (digit < 0 || digit >= b) break;
-                value = value * b + digit;
-                p++;
-            }
-            Write16(op2, value);
-            Write16((ushort)(op2 + 2), 0);
-            SetRegPair(AX, p);
-            Flag16(value, false, 0);
+            SetRegPair(HX, PC);
+            ParseBigNumber(op1, op2, destLength, sourceLength + 1);
             return;
         }
         if (selector == 9) // CFB/OBASECONV: big number to formatted base string.
         {
-            int len = Reg(AL);
-            if (len <= 0) len = 1;
-            int b = (Read8(op1) & 0x7F) + 2;
-            if (b < 2 || b > 36) b = 10;
-            int value = ReadBigInt(op2, Math.Min(4, Math.Max(1, len)));
-            string digits = Convert.ToString(Math.Abs(value), b).ToUpperInvariant();
-            if (value < 0) digits = "-" + digits;
-            byte pad = Reg(BL);
-            if (pad == 0 || pad == 0xFF) pad = 0xA0;
-            for (int i = 0; i < len; i++) Write8((ushort)(op1 + i), pad);
-            int start = Math.Max(0, len - digits.Length);
-            for (int i = 0; i < digits.Length && start + i < len; i++) Write8((ushort)(op1 + start + i), digits[i] | 0x80);
-            SetRegPair(AX, (ushort)(op1 + len));
-            Flag16(value, false, 0);
+            SetRegPair(HX, PC);
+            FormatBigNumber(op1, op2, destLength, sourceLength + 1);
             return;
         }
         throw new InvalidOperationException($"unsupported bignum selector {selector:X} modes={m},{n} at ${(ushort)(PC - 1):X4}");
     }
 
-    // 0x47 / 0x67 block instructions: 47 ssssmmnn ...  (see wiki OpC_40-4F).  67 takes its length-1 from AL.
-    //   sel 4 memcpy, 8 memcmp, 9 memset.  Operand modes: 0 direct address word, 1 indexed (regs byte + imm),
-    //   2 register (one byte: operand-1 reg in the high nibble, operand-2 reg in the low nibble),
-    //   3 literal (inline bytes: `len` of them for memcpy/memcmp, one byte for memset).
-    void MemOp()
+    void ParseBigNumber(ushort source, ushort dest, int destLength, int radix)
     {
-        byte ib = Fetch();
-        int sel = ib >> 4, mm = (ib >> 2) & 3, nn = ib & 3;
-        if (sel != 4 && sel != 8 && sel != 9) { Unknown(); return; }
-        int len = (op == 0x67 ? Reg(AL) : Fetch()) + 1;
-        byte regs = (mm == 2 || nn == 2) ? Fetch() : (byte)0;
-        ushort Operand(int mode, bool first, int inlineLen)
+        int length = Reg(AL);
+        BigInteger value = 0;
+        BigInteger limit = BigInteger.One << (destLength * 8);
+        for (int i = 0; i < length; i++)
         {
-            switch (mode)
+            int character = Read8((ushort)(source + i)) & 0x7F;
+            if (character < '0' || (character > '9' && character < 'A'))
             {
-                case 0: return Fetch16();
-                case 1:
-                {
-                    byte rr = Fetch(); int r1 = rr >> 4, r2 = rr & 15;
-                    int imm = (r1 & 1) != 0 ? (short)Fetch16() : unchecked((sbyte)Fetch());
-                    return (ushort)(imm + RegPair(r1 >> 1) + ((r2 >> 1) != 0 ? RegPair(r2 >> 1) : 0));
-                }
-                case 2: return RegPair((first ? regs >> 4 : regs & 15) >> 1);
-                default: { ushort a = PC; PC += (ushort)inlineLen; return a; }
+                flags = I | N;
+                return;
+            }
+            int digit = character <= '9' ? character - '0' : character - 'A' + 10;
+            if (digit >= radix)
+            {
+                flags = (byte)(I | (digit == radix ? Z : 0));
+                return;
+            }
+            value = value * radix + digit;
+            if (value >= limit)
+            {
+                flags = (byte)(I | (i + 1 == length ? Z : 0));
+                return;
             }
         }
-        ushort ea1 = Operand(mm, true, sel == 9 ? 1 : len);
-        ushort ea2 = Operand(nn, false, len);
-        if (sel == 4) for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), Read8((ushort)(ea1 + i)));
-        else if (sel == 9) { byte v = Read8(ea1); for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), v); Flag8(v, false, 0); }
+
+        int combined = 0;
+        for (int i = 0; i < destLength; i++)
+        {
+            int current = (int)((value >> (8 * (destLength - i - 1))) & 0xFF);
+            Write8((ushort)(dest + i), current);
+            combined |= current;
+        }
+        flags = 0;
+        Flag8(combined, false, 0);
+    }
+
+    BigInteger ReadSignedBigNumber(ushort address, int length)
+    {
+        BigInteger value = unchecked((sbyte)Read8(address));
+        for (int i = 1; i < length; i++)
+            value = (value << 8) | Read8((ushort)(address + i));
+        return value;
+    }
+
+    void WriteBigNumber(ushort address, int length, BigInteger value, bool lowByteFirst)
+    {
+        if (lowByteFirst)
+        {
+            for (int i = length - 1; i >= 0; i--)
+            {
+                Write8((ushort)(address + i), (int)(value & 0xFF));
+                value >>= 8;
+            }
+        }
         else
         {
-            int i = 0, d = 0;
-            for (; i < len; i++) { d = Read8((ushort)(ea1 + i)) - Read8((ushort)(ea2 + i)); if (d != 0) break; }
-            flags = (byte)(flags & ~(N | Z)); if (d == 0) flags |= Z; else if (d < 0) flags |= N;
+            for (int i = 0; i < length; i++)
+                Write8((ushort)(address + i), (int)((value >> (8 * (length - i - 1))) & 0xFF));
         }
+    }
+
+    void MultiplyOrDivideBigNumber(int selector, ushort source, int sourceLength, ushort dest, int destLength)
+    {
+        bool multiply = selector == 5;
+        BigInteger operand = ReadSignedBigNumber(source, sourceLength);
+        if (!multiply && operand.IsZero)
+        {
+            flags = I | N;
+            return;
+        }
+        BigInteger original = ReadSignedBigNumber(dest, destLength);
+        bool negative = (original.Sign < 0) != (operand.Sign < 0);
+        BigInteger magnitude = BigInteger.Abs(original);
+        if (original.Sign < 0)
+            WriteBigNumber(dest, destLength, magnitude, lowByteFirst: false);
+
+        BigInteger remainder = 0;
+        BigInteger result = multiply
+            ? magnitude * BigInteger.Abs(operand)
+            : BigInteger.DivRem(magnitude, BigInteger.Abs(operand), out remainder);
+        if (!multiply)
+        {
+            WriteBigNumber(dest, destLength, result, lowByteFirst: false);
+            if (selector == 7)
+            {
+                WriteBigNumber(RegPair(AX), sourceLength, original.Sign < 0 ? -remainder : remainder, lowByteFirst: false);
+                // The ROM normalizes the quotient in place after writing the remainder.
+                result = ReadSignedBigNumber(dest, destLength);
+            }
+        }
+        if (negative) result = -result;
+        WriteBigNumber(dest, destLength, result, lowByteFirst: true);
+
+        BigInteger sign = BigInteger.One << (destLength * 8 - 1);
+        BigInteger stored = result & ((sign << 1) - 1);
+        bool overflow = multiply && (result < -sign || result >= sign || (result.IsZero && negative));
+        flags = (byte)((stored >= sign ? N : 0) | (stored.IsZero && !(negative && multiply) ? Z : 0)
+            | (overflow ? I : 0) | (selector == 7 && remainder.IsZero ? C : 0));
+    }
+
+    void FormatBigNumber(ushort field, ushort source, int sourceLength, int radix)
+    {
+        UInt128 value = 0;
+        for (int i = 0; i < sourceLength; i++)
+            value = (value << 8) | Read8((ushort)(source + i));
+
+        int size = Reg(AL);
+        if (size == 0) size = 256;
+        int remaining = size;
+        ushort cursor = (ushort)(field + size - 1);
+        bool padding = false;
+        bool repeatedMarker = false;
+        while (remaining > 0)
+        {
+            if (value == 0 && (padding || size == 1)) break;
+            int marker = Read8(cursor) & 0x7F;
+            if (marker == '#')
+            {
+                if (padding)
+                {
+                    // A second # consumes digits and count at the same address.
+                    if (remaining == 1) break;
+                    repeatedMarker = true;
+                    value /= (uint)radix;
+                    remaining--;
+                    continue;
+                }
+                padding = true;
+                if (value == 0) break;
+            }
+            if (marker == '@' || marker == '#')
+            {
+                int digit = (int)(value % (uint)radix);
+                value /= (uint)radix;
+                Write8(cursor, 0x80 | (digit < 10 ? '0' + digit : 'A' + digit - 10));
+            }
+            cursor--;
+            remaining--;
+        }
+
+        SetRegPair(AX, cursor);
+        flags = (byte)(value != 0 ? I : 0);
+        Flag16(cursor, false, 0);
+        // If repeated markers leave just the current slot, the ROM skips padding.
+        if (padding && value == 0 && (!repeatedMarker || remaining > 1))
+        {
+            byte pad = Reg(BL);
+            while (remaining-- > 0) Write8(cursor--, pad);
+        }
+    }
+
+    // The 0x67 form takes the length from AL and, for MVV, the terminator from AH.
+    void MemOp()
+    {
+        byte spec = Fetch();
+        int selector = spec >> 4;
+        int sourceMode = (spec >> 2) & 3;
+        int destMode = spec & 3;
+        if (selector != 0 && selector != 1 && selector != 2 && selector != 4 && selector != 5 && selector != 6 && selector != 8 && selector != 9)
+        {
+            Unknown();
+            return;
+        }
+
+        if (selector == 1)
+        {
+            if (sourceMode == 3 || destMode == 3) { Unknown(); return; }
+            int end = (op == 0x67 ? Reg(AH) : Fetch()) & 0x7F;
+            byte? compareRegisters = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+            ushort first = ExtendedOperandAddress(sourceMode, 0, true, compareRegisters);
+            ushort second = ExtendedOperandAddress(destMode, 0, false, compareRegisters);
+            SetRegPair(HX, PC);
+            CompareTerminatedStrings(first, second, end);
+            return;
+        }
+
+        if (selector == 0)
+        {
+            if (sourceMode == 3 || destMode == 3) { Unknown(); return; }
+            byte? cvxRegisters = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+            ushort baseWord = ExtendedOperandAddress(sourceMode, 2, true, cvxRegisters);
+            ushort record = ExtendedOperandAddress(destMode, 0, false, cvxRegisters);
+            SetRegPair(HX, PC);
+            ConvertExecutable(Read16(baseWord), record);
+            return;
+        }
+
+        int length = (op == 0x67 ? Reg(AL) : Fetch()) + 1;
+        byte terminator = 0;
+        if (selector == 2) terminator = op == 0x67 ? Reg(AH) : Fetch();
+        byte? registers = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+        ushort source = ExtendedOperandAddress(sourceMode, selector == 9 ? 1 : length, true, registers);
+        ushort dest = ExtendedOperandAddress(destMode, length, false, registers);
+        SetRegPair(HX, PC);
+
+        if (selector == 2) // MVV: include the matching byte in the copy.
+        {
+            flags &= C | N;
+            for (int i = 0; i < length; i++)
+            {
+                byte value = Read8(source);
+                Write8(dest, value);
+                if (value == terminator)
+                {
+                    SetRegPair(DX, source);
+                    SetRegPair(EX, dest);
+                    return;
+                }
+                source++;
+                dest++;
+            }
+            flags |= I;
+            SetRegPair(DX, source);
+            SetRegPair(EX, dest);
+            return;
+        }
+        if (selector == 4) for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
+        else if (selector == 5 || selector == 6)
+        {
+            int result = 0;
+            for (int i = 0; i < length; i++)
+            {
+                ushort destination = (ushort)(dest + i);
+                int sourceByte = Read8((ushort)(source + i));
+                int destByte = Read8(destination);
+                int value = selector == 5 ? sourceByte & destByte : sourceByte | destByte;
+                Write8(destination, value);
+                result |= value;
+            }
+            Flag8(result, false, 0);
+        }
+        else if (selector == 9) { byte v = Read8(source); for (int i = 0; i < length; i++) Write8((ushort)(dest + i), v); Flag8(v, false, 0); }
+        else
+        {
+            int comparison = 0;
+            for (int i = 0; i < length; i++)
+            {
+                int sourceByte = Read8((ushort)(source + i));
+                comparison = Read8((ushort)(dest + i)) - sourceByte;
+                if (comparison != 0) break;
+            }
+            flags = (byte)((flags & (C | I)) | (comparison < 0 ? N : 0) | (comparison == 0 ? Z : 0));
+        }
+    }
+
+    static int FoldCenturionCharacter(byte value)
+    {
+        int character = value & 0x7F;
+        return character >= 'a' && character <= 'z' ? character - ('a' - 'A') : character;
+    }
+
+    void CompareTerminatedStrings(ushort source, ushort dest, int terminator)
+    {
+        int comparison = 0;
+        bool ended = false;
+        for (int i = 0; i < 256; i++)
+        {
+            int first = FoldCenturionCharacter(Read8(source++));
+            int second = FoldCenturionCharacter(Read8(dest++));
+            comparison = second - first;
+            if (comparison != 0 || first == terminator)
+            {
+                ended = true;
+                break;
+            }
+        }
+        SetRegPair(DX, source);
+        SetRegPair(EX, dest);
+        flags = (byte)((flags & C) | (comparison < 0 ? N : 0) | (comparison == 0 ? Z : 0) | (ended ? 0 : I));
+    }
+
+    void ConvertExecutable(ushort baseAddress, ushort source)
+    {
+        int type = Read8(source++);
+        if (type == 0x80) // End of sector marker.
+        {
+            flags = C | Z;
+            SetRegPair(EX, source);
+            return;
+        }
+
+        int length = Read8(source++);
+        ushort offset = Read16(source);
+        source += 2;
+        ushort dest = (ushort)(baseAddress + offset);
+        SetRegPair(AX, dest);
+        int checksum = type + length + (offset >> 8) + (offset & 0xFF);
+        flags = 0;
+        if (type == 0)
+        {
+            for (int i = 0; i < length; i++)
+            {
+                byte value = Read8(source++);
+                checksum += value;
+                Write8((ushort)(dest + i), value);
+            }
+            if (length == 0) flags = Z;
+        }
+        else
+        {
+            if ((length & 1) != 0) { flags = I; return; }
+            // The relocation loop decrements its byte counter after each word.
+            int bytes = length == 0 ? 256 : length;
+            int relocation = (sbyte)type * dest;
+            for (int i = 0; i < bytes; i += 2)
+            {
+                ushort fixup = Read16(source);
+                source += 2;
+                checksum += (fixup >> 8) + (fixup & 0xFF);
+                ushort target = (ushort)(baseAddress + fixup);
+                Write16(target, Read16(target) + relocation);
+            }
+        }
+
+        checksum += Read8(source++);
+        if ((checksum & 0xFF) != 0) { flags = I | Z; return; }
+        SetRegPair(EX, source);
     }
 
     void Dma()
@@ -2772,8 +3346,11 @@ public sealed class Cpu6
             case 1: SetRegPair(rp, dmaAddr); break;
             case 2: dmaCount = RegPair(rp); break;
             case 3: SetRegPair(rp, dmaCount); break;
-            case 4: dmaMode = (byte)hi; break;
-            case 6: break;
+            case 4: dmaMode = (byte)(hi & 3); break;
+            case 5: dmaMode = (byte)(RegPair(rp) & 3); break;
+            case 6: dmaEnabled = true; break;
+            case 7: dmaEnabled = false; break;
+            case 8: dmaMap = (byte)(RegPair(rp) & 7); break;
             default: Unknown(); break;
         }
     }
@@ -2787,7 +3364,7 @@ public sealed class Cpu6
             case 2: return (byte)hawkSectorAddress;
             case 3: return hawkWriteMask;
             case 4: return hawkStatus;
-            case 5: return hawkDriveStatus;
+            case 5: return HawkDriveStatus;
             case 8: return hawkCommand;
             default: return 0;
         }
@@ -2803,6 +3380,16 @@ public sealed class Cpu6
             case 4: hawkStatus = v; break;
             case 5: hawkDriveStatus = v; break;
             case 8: hawkCommand = v; ExecuteHawkCommand(v); break;
+            case 11:
+                hawkUnit = (byte)(v & 15);
+                hawkWriteMask = hawkCommand = hawkStatus = 0;
+                hawkDriveStatus = 0x3F;
+                hawkInterruptEnabled = hawkInterruptPending = false;
+                break;
+            case 12: hawkInterruptPending = true; break;
+            case 13: hawkInterruptEnabled = false; break;
+            case 14: hawkInterruptEnabled = true; break;
+            case 15: hawkInterruptPending = false; break;
         }
     }
     void ExecuteHawkCommand(byte cmd)
@@ -2814,17 +3401,17 @@ public sealed class Cpu6
         {
             switch (cmd)
             {
-                case 0: HawkTransfer(read: true); break;
-                case 1: HawkTransfer(read: false); break;
+                case 0: HawkTransfer(HawkOperation.Read); break;
+                case 1: HawkTransfer(HawkOperation.Write); break;
                 case 2: break; // seek: address register already names the target sector
                 case 3: hawkSectorAddress = 0; break; // return to zero
-                case 4: break; // verify read
+                case 4: HawkTransfer(HawkOperation.Verify); break;
                 case 5:
                 case 6: break; // format steps: acknowledge only
                 default: throw new InvalidOperationException("bad Hawk command");
             }
-            hawkStatus = 0;
             hawkDriveStatus = 0x3F;
+            if (cmd <= 4) hawkInterruptPending = true;
         }
         catch
         {
@@ -2841,8 +3428,11 @@ public sealed class Cpu6
         return ((cylinder * HawkHeads) + head) * HawkSectorsPerTrack + sector;
     }
     int HawkImageOffsetForLogicalSector(int logicalSector) => HawkImageOffset + logicalSector * HawkSectorStride;
-    void HawkTransfer(bool read)
+    enum HawkOperation { Read, Write, Verify }
+
+    void HawkTransfer(HawkOperation operation)
     {
+        bool read = operation == HawkOperation.Read;
         int unit = ActiveHawkUnit;
         byte[] image = ActiveHawkImage();
         int logicalSector = HawkLogicalSectorForAddress();
@@ -2854,20 +3444,24 @@ public sealed class Cpu6
         {
             int cylinder = (hawkSectorAddress >> 5) & 0x7FF, head = (hawkSectorAddress >> 4) & 1, sector = hawkSectorAddress & 0x0F;
             string first16 = read && imageOffset >= 0 && imageOffset < image.Length ? BitConverter.ToString(image, imageOffset, Math.Min(16, Math.Min(HawkSectorSize, image.Length - imageOffset))).Replace("-", " ") : "";
-            Console.Error.WriteLine($"Hawk {(read ? "READ" : "WRITE")} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
+            Console.Error.WriteLine($"Hawk {operation.ToString().ToUpperInvariant()} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
         }
-        int remaining = count, done = 0;
+        byte[] verify = operation == HawkOperation.Verify ? new byte[Math.Min(count, HawkSectorSize)] : null;
+        int remaining = count;
         while (remaining > 0)
         {
             int n = Math.Min(HawkSectorSize, remaining);
             int off = HawkImageOffsetForLogicalSector(logicalSector++);
             if (off < 0 || off + n > image.Length) throw new InvalidOperationException($"Hawk address out of range: unit={unit} addr=${hawkSectorAddress:X4} offset={off} count={n}");
-            if (read) Buffer.BlockCopy(image, off, mem, dmaAddr + done, n);
-            else Buffer.BlockCopy(mem, dmaAddr + done, image, off, n);
-            done += n;
+            if (verify != null)
+            {
+                CopyDma(verify, 0, n, fromDevice: false);
+                if (!image.AsSpan(off, n).SequenceEqual(verify.AsSpan(0, n))) hawkStatus |= 0x40;
+            }
+            else CopyDma(image, off, n, read);
             remaining -= n;
         }
-        if (!read) SaveHawk(unit);
+        if (operation == HawkOperation.Write) SaveHawk(unit);
     }
 
     byte ReadFloppyReg(ushort a)
@@ -2939,6 +3533,24 @@ public sealed class Cpu6
         finally { ffcStatus = 1; }
     }
 
+    void CopyDma(byte[] device, int deviceOffset, int length, bool fromDevice)
+    {
+        while (length > 0)
+        {
+            ushort logical = dmaAddr;
+            int physical = Phys(logical, dmaMap);
+            int count = Math.Min(length, 0x800 - (logical & 0x7FF));
+            if (physical < 0x100 || physical + count > Math.Min(RamBytes, 0x3F000))
+                throw new InvalidOperationException($"DMA map {dmaMap} addresses unavailable RAM at ${physical:X5}");
+            if (fromDevice) LoadPhysicalRam(device, deviceOffset, physical, count, writeEvenParity);
+            else Buffer.BlockCopy(mem, physical, device, deviceOffset, count);
+            dmaAddr = (ushort)(dmaAddr + count);
+            dmaCount = (ushort)(dmaCount + count);
+            deviceOffset += count;
+            length -= count;
+        }
+    }
+
     int DmaTransferCount()
     {
         // Centurion boot code programs DMA count as one's-complement-ish FFFF-n;
@@ -2952,7 +3564,7 @@ public sealed class Cpu6
         if (count <= 0) count = 1;
         if (dmaAddr + count > 65536) throw new InvalidOperationException("FFC command DMA crosses memory end");
         ffcCommandBuffer = new byte[count];
-        Buffer.BlockCopy(mem, dmaAddr, ffcCommandBuffer, 0, count);
+        CopyDma(ffcCommandBuffer, 0, count, fromDevice: false);
         if (FloppyTrace) Console.Error.WriteLine($"FFC CMDBUF dma=${dmaAddr:X4} count={count} bytes={BitConverter.ToString(ffcCommandBuffer).Replace("-", " ")}");
     }
 
@@ -3005,8 +3617,8 @@ public sealed class Cpu6
                 : $"track={track:D2} head={head} sector={sector:D2} disk6=${(track * FloppySectorsPerTrack + sector):X4}";
             Console.Error.WriteLine($"FFC {(read ? "READ" : "WRITE")} unit={unit} {addr} bytes={bytes} dma=${dmaAddr:X4} raw_offset={imageOffset} first16={first16}");
         }
-        if (read) Buffer.BlockCopy(floppyImage, imageOffset, mem, dmaAddr, bytes);
-        else { Buffer.BlockCopy(mem, dmaAddr, floppyImage, imageOffset, bytes); SaveFloppy(); }
+        CopyDma(floppyImage, imageOffset, bytes, read);
+        if (!read) SaveFloppy();
         floppyUnit = (byte)unit; floppyTrack = (byte)track; floppySector = (byte)sector; floppyHead = (byte)head; floppyStatus = 1;
         ffcResult = 0;
     }
@@ -3020,8 +3632,8 @@ public sealed class Cpu6
         if (imageOffset + FloppySectorSize > floppyImage.Length) throw new InvalidOperationException("floppy image is too small for requested sector");
         int count = dmaCount == 0 ? FloppySectorSize : Math.Min(dmaCount, (ushort)FloppySectorSize);
         if (dmaAddr + count > 65536) throw new InvalidOperationException("floppy DMA transfer crosses memory end");
-        if (read) Buffer.BlockCopy(floppyImage, imageOffset, mem, dmaAddr, count);
-        else { Buffer.BlockCopy(mem, dmaAddr, floppyImage, imageOffset, count); SaveFloppy(); }
+        CopyDma(floppyImage, imageOffset, count, read);
+        if (!read) SaveFloppy();
     }
     void EnsureFloppy()
     {
@@ -3058,58 +3670,90 @@ public sealed class Cpu6
         return true;
     }
 
-    void Arith8(int lhs, int rhs, bool subtract)
+    int Adjust(int value, int width, int delta)
     {
-        lhs &= 0xFF; rhs &= 0xFF;
-        int transformed = subtract ? (rhs ^ 0xFF) : rhs;
-        int raw = lhs + transformed + (subtract ? 1 : 0), v = raw & 0xFF;
-        int f = raw > 0xFF ? (I | C) : 0;
-        if (((lhs & 0x7F) + (transformed & 0x7F) + (subtract ? 1 : 0)) > 0x7F) f ^= I;
-        if (v == 0) f |= Z; if ((v & 0x80) != 0) f |= N;
-        flags = (byte)f;
+        int sign = 1 << (width - 1);
+        int range = sign << 1;
+        int signedResult = (value < sign ? value : value - range) + delta;
+        int result = signedResult & (range - 1);
+        flags = (byte)((flags & C) | (signedResult < -sign || signedResult >= sign ? I : 0)
+            | ((result & sign) != 0 ? N : 0) | (result == 0 ? Z : 0));
+        return result;
     }
-    void Arith16(int lhs, int rhs, bool subtract)
+    int Invert(int value, int width, int immediate)
     {
-        lhs &= 0xFFFF; rhs &= 0xFFFF;
-        int transformed = subtract ? (rhs ^ 0xFFFF) : rhs;
-        int raw = lhs + transformed + (subtract ? 1 : 0), v = raw & 0xFFFF;
-        int f = raw > 0xFFFF ? (I | C) : 0;
-        if (((lhs & 0x7FFF) + (transformed & 0x7FFF) + (subtract ? 1 : 0)) > 0x7FFF) f ^= I;
-        if (v == 0) f |= Z; if ((v & 0x8000) != 0) f |= N;
-        flags = (byte)f;
+        int mask = (1 << width) - 1;
+        int inverted = ~value & mask;
+        if (immediate == 0)
+        {
+            if (width == 8) Flag8(inverted, false, 0);
+            else Flag16(inverted, false, 0);
+            return inverted;
+        }
+        int result = Adjust(inverted, width, immediate);
+        flags = (byte)((flags & ~C) | (inverted + immediate > mask ? C : 0));
+        return result;
     }
-    void Inc8(int r) { int old = Reg(r); Reg(r, old + 1); Arith8(old, 1, false); }
-    void Dec8(int r) { int old = Reg(r); Reg(r, old - 1); Arith8(old, 1, true); }
-    void Add8(int d, int s) { int v = Reg(d) + Reg(s); Reg(d, v); Flag8(v, true, v & 0x100); } void Sub8(int d, int s) { int v = Reg(s) - Reg(d); Reg(d, v); Flag8(v, true, v >= 0 ? 1 : 0); } // dst = src - dst; L set when no borrow
+    void AdjustByteRegister(int register, int delta) => Reg(register, Adjust(Reg(register), 8, delta));
+    void AdjustWordRegister(int register, int delta) =>
+        SetRegPair(register, (ushort)Adjust(RegPair(register), 16, delta));
+    void SetArithmeticFault(int overflowBits, int signBit) =>
+        flags = (byte)((flags & ~I) | ((overflowBits & signBit) != 0 ? I : 0));
+
+    void Add8(int d, int s)
+    {
+        int source = Reg(s), dest = Reg(d);
+        int result = source + dest;
+        Reg(d, result);
+        Flag8(result, true, result & 0x100);
+        SetArithmeticFault(~(source ^ dest) & (source ^ result), 0x80);
+    }
+
+    void Sub8(int d, int s)
+    {
+        int source = Reg(s), dest = Reg(d);
+        int result = source - dest;
+        Reg(d, result);
+        Flag8(result, true, result >= 0 ? 1 : 0);
+        SetArithmeticFault((source ^ dest) & (source ^ result), 0x80);
+    }
     void And8(int d, int s) { int v = Reg(d) & Reg(s); Reg(d, v); Flag8(v, true, 0); } void Or8(int d, int s) { int v = Reg(d) | Reg(s); Reg(d, v); Flag8(v, true, 0); } void Xor8(int d, int s) { int v = Reg(d) ^ Reg(s); Reg(d, v); Flag8(v, true, 0); }
-    void SetShiftFlags(int value, int width, int fault, int link)
+    int ShiftLeft(int value, int width, int count)
     {
-        int mask = width == 8 ? 0xFF : 0xFFFF, sign = width == 8 ? 0x80 : 0x8000;
-        value &= mask; flags = (byte)((flags & 0x0F) | (fault != 0 ? I : 0) | (link != 0 ? C : 0));
-        if (value == 0) flags |= Z; if ((value & sign) != 0) flags |= N;
+        int sign = 1 << (width - 1);
+        int range = sign << 1;
+        long unsignedResult = (long)value << count;
+        long signedResult = (long)(value < sign ? value : value - range) << count;
+        int result = (int)(unsignedResult & (range - 1));
+        flags = (byte)(((unsignedResult & range) != 0 ? C : 0)
+            | (signedResult < -sign || signedResult >= sign ? I : 0)
+            | ((result & sign) != 0 ? N : 0) | (result == 0 ? Z : 0));
+        return result;
     }
-    void ShiftLeftNoFault8(int r) { int v = Reg(r), link = (v >> 7) & 1; v <<= 1; Reg(r, v); SetShiftFlags(v, 8, 0, link); }
-    void ShiftLeftFault8(int r) { int v = Reg(r), link = (v >> 7) & 1; int fault = ((((v & 0x80) != 0 ? 0xFF : 0) ^ v) & 0x40) != 0 ? 1 : 0; v <<= 1; Reg(r, v); SetShiftFlags(v, 8, fault, link); }
-    void Shl8(int r) { ShiftLeftFault8(r); } void Shr8(int r) { int v = Reg(r); Reg(r, v >> 1); Flag8(v >> 1, true, v & 1); } void Rlc8(int r) { int v = Reg(r); int c = v & 0x80; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFF; Reg(r, v); Flag8(v, true, c); } void Rrc8(int r) { int v = Reg(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x80 : 0); Reg(r, v); Flag8(v, true, c); }
-    void Inc16(int r) { int old = RegPair(r); SetRegPair(r, (ushort)(old + 1)); Arith16(old, 1, false); }
-    void Dec16(int r) { int old = RegPair(r); SetRegPair(r, (ushort)(old - 1)); Arith16(old, 1, true); }
+    int ShiftRightArithmetic(int value, int width, int count)
+    {
+        int signed = width == 8 ? (sbyte)value : (short)value;
+        int result = signed >> count;
+        flags = (byte)((flags & I) | (((signed >> (count - 1)) & 1) != 0 ? C : 0)
+            | (result < 0 ? N : 0) | (result == 0 ? Z : 0));
+        return result;
+    }
+    void Rlc8(int r) { int v = Reg(r); int c = v & 0x80; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFF; Reg(r, v); Flag8(v, true, c); } void Rrc8(int r) { int v = Reg(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x80 : 0); Reg(r, v); Flag8(v, true, c); }
     void Add16(int d, int s) { int v = RegPair(d) + RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, v & 0x10000); } void Sub16(int d, int s) { int v = RegPair(s) - RegPair(d); SetRegPair(d, (ushort)v); Flag16(v, true, v >= 0 ? 1 : 0); }
     void And16(int d, int s) { int v = RegPair(d) & RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Or16(int d, int s) { int v = RegPair(d) | RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Xor16(int d, int s) { int v = RegPair(d) ^ RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); }
-    void ShiftLeftNoFault16(int r) { int v = RegPair(r), link = (v >> 15) & 1; v <<= 1; SetRegPair(r, (ushort)v); SetShiftFlags(v, 16, 0, link); }
-    void ShiftLeftFault16(int r) { int v = RegPair(r), link = (v >> 15) & 1; int fault = ((((v & 0x8000) != 0 ? 0xFFFF : 0) ^ v) & 0x4000) != 0 ? 1 : 0; v <<= 1; SetRegPair(r, (ushort)v); SetShiftFlags(v, 16, fault, link); }
-    void Shl16(int r) { ShiftLeftFault16(r); } void Shr16(int r) { int v = RegPair(r); SetRegPair(r, (ushort)(v >> 1)); Flag16(v >> 1, true, v & 1); } void Rlc16(int r) { int v = RegPair(r); int c = v & 0x8000; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFFFF; SetRegPair(r, (ushort)v); Flag16(v, true, c); } void Rrc16(int r) { int v = RegPair(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x8000 : 0); SetRegPair(r, (ushort)v); Flag16(v, true, c); }
+    void Rlc16(int r) { int v = RegPair(r); int c = v & 0x8000; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFFFF; SetRegPair(r, (ushort)v); Flag16(v, true, c); } void Rrc16(int r) { int v = RegPair(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x8000 : 0); SetRegPair(r, (ushort)v); Flag16(v, true, c); }
 
     void Unknown() { throw new InvalidOperationException(String.Format("unknown/unsupported opcode {0:X2} near {1:X4} next={2:X2} {3:X2} {4:X2} {5:X2} {6:X2} {7:X2}", op, (ushort)(PC - 1), Peek(PC), Peek((ushort)(PC + 1)), Peek((ushort)(PC + 2)), Peek((ushort)(PC + 3)), Peek((ushort)(PC + 4)), Peek((ushort)(PC + 5)))); }
     string FlagString() { char[] s = new char[] { '-', '-', '-', '-' }; if ((flags & C) != 0) s[0] = 'C'; if ((flags & I) != 0) s[1] = 'I'; if ((flags & N) != 0) s[2] = 'N'; if ((flags & Z) != 0) s[3] = 'Z'; return new string(s); }
     public void DumpMem(ushort a, ushort n) { for (int i = 0; i < n; i += 16) { var sb = new StringBuilder(); sb.Append($"{(ushort)(a + i):X4}:"); for (int j = 0; j < 16 && i + j < n; j++) sb.Append($" {Peek((ushort)(a + i + j)):X2}"); Console.WriteLine(sb.ToString()); } }
     public void PrintRegs() { Console.WriteLine("PC={0:X4} FLAGS={1} IPL={2:X1} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", PC, FlagString(), ipl, RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX)); }
-    public void Dump(ushort a, int len) { for (int i = 0; i < len; i += 16) { Console.Write("{0:X4}: ", (ushort)(a + i)); for (int j = 0; j < 16 && i + j < len; j++) Console.Write("{0:X2} ", Read8((ushort)(a + i + j))); Console.WriteLine(); } }
+    public void Dump(ushort a, int len) { for (int i = 0; i < len; i += 16) { Console.Write("{0:X4}: ", (ushort)(a + i)); for (int j = 0; j < 16 && i + j < len; j++) Console.Write("{0:X2} ", Read8((ushort)(a + i + j), cpuRead: false)); Console.WriteLine(); } }
     public void Modify(ushort a)
     {
         Console.WriteLine("memory modify: hex byte(s), blank=next, -=previous, .=done");
         while (true)
         {
-            Console.Write("{0:X4} {1:X2}: ", a, Read8(a));
+            Console.Write("{0:X4} {1:X2}: ", a, Read8(a, cpuRead: false));
             string line = Console.ReadLine();
             if (line == null) return;
             line = line.Trim();
@@ -3121,19 +3765,19 @@ public sealed class Cpu6
             {
                 int v = Int32.Parse(bytes[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
                 if (v < 0 || v > 0xFF) throw new ArgumentException("byte out of range: " + bytes[i]);
-                Write8(a, v); a++;
+                Write8(a, v, cpuWrite: false); a++;
             }
         }
     }
     public void SetByName(string name, ushort v) { name = name.ToLowerInvariant(); if (name == "pc") PC = v; else if (name == "ax") SetRegPair(AX, v); else if (name == "bx") SetRegPair(BX, v); else if (name == "rt") SetRegPair(RT, v); else if (name == "dx") SetRegPair(DX, v); else if (name == "ex") SetRegPair(EX, v); else if (name == "sp") SetRegPair(SP, v); else if (name == "gx") SetRegPair(GX, v); else if (name == "hx") SetRegPair(HX, v); else throw new ArgumentException("unknown register " + name); }
     public ushort GetRegPair(int r) { return RegPair(r); }
     public byte Peek(ushort a) { int p = Phys(a); return p >= 0x3F000 ? mem[0x30000 | (p & 0xFFFF)] : p < RamBytes ? mem[p] : (byte)0xFF; }
-    public void Poke(ushort a, byte v) { Write8(a, v); }
+    public void Poke(ushort a, byte v) { Write8(a, v, cpuWrite: false); }
     public string Flags { get { return FlagString(); } }
     public byte Ipl { get { return ipl; } }
     public int TerminalInputCount { get { return terminalInput.Count; } }
     public int Mux1InputCount { get { return mux1Input.Count; } }
-    public int InterruptDepth { get { return interruptStack.Count; } }
+    public int InterruptDepth { get { return interruptDepth; } }
     public ushort DmaAddr { get { return dmaAddr; } }
     public ushort DmaCount { get { return dmaCount; } }
     public byte DmaMode { get { return dmaMode; } }
@@ -3151,7 +3795,8 @@ public sealed class Cpu6
     public byte FloppyHead { get { return floppyHead; } }
     public byte HawkCommand { get { return hawkCommand; } }
     public byte HawkStatus { get { return hawkStatus; } }
-    public byte HawkDriveStatus { get { return hawkDriveStatus; } }
+    public byte HawkDriveStatus => (byte)((hawkDriveStatus & ~0x40) |
+        ((hawkWriteMask & (1 << (hawkUnit & 7))) != 0 ? 0x40 : 0));
     public byte HawkUnit { get { return hawkUnit; } }
     public ushort HawkSectorAddress { get { return hawkSectorAddress; } }
     public int HawkCylinder { get { return (hawkSectorAddress >> 5) & 0x7FF; } }
@@ -3200,11 +3845,16 @@ public sealed class Cpu6
         if (debugDepositActive) DebugDepositKey(b);
         else if (cedActive) CedKey(b);
         else if (keyTraceActive) KeyTraceKey(b);
-        else terminalInput.Enqueue(b);
+        else
+        {
+            terminalInput.Enqueue(b);
+            RefreshMuxInterrupt();
+        }
     }
 
     public void QueueMux1Input(byte b)
     {
         mux1Input.Enqueue(b);
+        RefreshMuxInterrupt();
     }
 }
