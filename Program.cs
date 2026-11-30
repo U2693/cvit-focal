@@ -2960,21 +2960,8 @@ public sealed class Cpu6
         }
         if (selector == 8) // CTB/IBASECONV: base string to big number.
         {
-            int b = sourceLength + 1;
-            int value = 0;
-            ushort p = (ushort)(op1 + 1);
-            while (p != 0)
-            {
-                int ch = Read8(p) & 0x7F;
-                int digit = ch >= '0' && ch <= '9' ? ch - '0' : ch >= 'A' && ch <= 'Z' ? ch - 'A' + 10 : -1;
-                if (digit < 0 || digit >= b) break;
-                value = value * b + digit;
-                p++;
-            }
-            Write16(op2, value);
-            Write16((ushort)(op2 + 2), 0);
-            SetRegPair(AX, p);
-            Flag16(value, false, 0);
+            SetRegPair(HX, PC);
+            ParseBigNumber(op1, op2, destLength, sourceLength + 1);
             return;
         }
         if (selector == 9) // CFB/OBASECONV: big number to formatted base string.
@@ -2984,6 +2971,44 @@ public sealed class Cpu6
             return;
         }
         throw new InvalidOperationException($"unsupported bignum selector {selector:X} modes={m},{n} at ${(ushort)(PC - 1):X4}");
+    }
+
+    void ParseBigNumber(ushort source, ushort dest, int destLength, int radix)
+    {
+        int length = Reg(AL);
+        BigInteger value = 0;
+        BigInteger limit = BigInteger.One << (destLength * 8);
+        for (int i = 0; i < length; i++)
+        {
+            int character = Read8((ushort)(source + i)) & 0x7F;
+            if (character < '0' || (character > '9' && character < 'A'))
+            {
+                flags = I | N;
+                return;
+            }
+            int digit = character <= '9' ? character - '0' : character - 'A' + 10;
+            if (digit >= radix)
+            {
+                flags = (byte)(I | (digit == radix ? Z : 0));
+                return;
+            }
+            value = value * radix + digit;
+            if (value >= limit)
+            {
+                flags = (byte)(I | (i + 1 == length ? Z : 0));
+                return;
+            }
+        }
+
+        int combined = 0;
+        for (int i = 0; i < destLength; i++)
+        {
+            int current = (int)((value >> (8 * (destLength - i - 1))) & 0xFF);
+            Write8((ushort)(dest + i), current);
+            combined |= current;
+        }
+        flags = 0;
+        Flag8(combined, false, 0);
     }
 
     BigInteger ReadSignedBigNumber(ushort address, int length)

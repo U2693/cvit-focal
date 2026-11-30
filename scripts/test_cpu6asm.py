@@ -427,6 +427,16 @@ class EmuTests(unittest.TestCase):
         self.assertIn(f"{field:04X}: 00 00 00 00 00 B1 00 00 01", out)
         self.assertIn("FLAGS=----", out)
 
+    def test_parse_bignum_uses_al_characters_and_keeps_ax(self):
+        def prog(a):
+            a.lda_i(0xAB06).raw(0x46, 0x83, 0x80)
+            a.u16("digits").u16(0x3000).hlt()
+            a.label("digits").db(b"1200009")
+        regs, out = self.run_prog(prog, ("--dump", "3000", "5"))
+        self.assertEqual(regs["AX"], 0xAB06)
+        self.assertIn("3000: 00 01 D4 C0 00", out)
+        self.assertIn("FLAGS=--N-", out)
+
     def test_format_bignum_treats_the_full_source_as_unsigned(self):
         def prog(a):
             a.lda_i(4).raw(0x46, 0x8F, 0x90).u16("field").u16("value").hlt()
