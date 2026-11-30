@@ -197,6 +197,27 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.run_prog(prog, address=0x2000)
         self.assertEqual((regs["DX"], regs["AX"]), (0x1234, 0x5678))
 
+    def test_bignum_compare_literal_against_indexed_byte(self):
+        def prog(a):
+            a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)
+            a.raw(0x46, 0x00, 0x2D, 0x04, 0x60, 0x01)
+        _, out = self.run_prog(prog, ("--dump", "4001", "1"))
+        self.assertIn("FLAGS=--N-", out)
+        self.assertIn("HX=010F", out)
+        self.assertIn("4001: 02", out)
+
+    def test_bignum_compare_wider_source_sets_destination_overflow(self):
+        def prog(a):
+            a.lda_i(0x00FF).sta_d(0x4000).stab_d(0x5000)
+            a.lda_i(0x4000).ldb_i(0x5000).raw(0x46, 0x10, 0x2A, 0x02)
+        _, flags = self.regs(prog)
+        self.assertEqual(flags, "CIN-")
+
+    def test_bignum_compare_uses_all_sixteen_bytes(self):
+        high = b"\x01" + b"\x00" * 15
+        _, flags = self.regs(lambda a: a.raw(0x46, 0xFF, 0x2F).db(high, bytes(16)))
+        self.assertEqual(flags, "--N-")
+
     def test_mul_reg_reg_even_dst(self):          # MUL B,A: B*A -> A,B
         r, _ = self.regs(lambda a: a.lda_i(0x3003).ldb_i(6).mulu("B", "A"))
         self.assertEqual((r["AX"], r["BX"]), (0x0001, 0x2012))

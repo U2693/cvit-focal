@@ -15,6 +15,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
@@ -2698,7 +2699,7 @@ public sealed class Cpu6
             default: Unknown(); break;
         }
     }
-    ushort ExtendedOperandAddress(int mode)
+    ushort ExtendedOperandAddress(int mode, int length, bool first, byte? sharedRegisters)
     {
         switch (mode & 3)
         {
@@ -2710,8 +2711,19 @@ public sealed class Cpu6
                 int disp = (regs & 0x10) != 0 ? Fetch16() : unchecked((sbyte)Fetch());
                 return (ushort)(disp + RegPair(r1) + (r2 == AX ? 0 : RegPair(r2)));
             }
-            case 2: return RegPair((Fetch() & 15) >> 1);
-            case 3: return PC;
+            case 2:
+            {
+                byte registers = sharedRegisters ?? Fetch();
+                int register = first ? registers >> 4 : registers & 15;
+                if ((register & 1) != 0) Unknown();
+                return RegPair(register >> 1);
+            }
+            case 3:
+            {
+                ushort address = PC;
+                PC += (ushort)length;
+                return address;
+            }
             default: return 0;
         }
     }
@@ -2726,15 +2738,42 @@ public sealed class Cpu6
         return v;
     }
 
+    BigInteger ReadSignedBigNumber(ushort address, int length)
+    {
+        Span<byte> bytes = stackalloc byte[length];
+        for (int i = 0; i < length; i++) bytes[i] = Read8((ushort)(address + i));
+        return new BigInteger(bytes, isBigEndian: true);
+    }
+
     void BigNum()
     {
+        byte lengths = Fetch();
         byte spec = Fetch();
         int selector = spec >> 4, m = (spec >> 2) & 3, n = spec & 3;
-        ushort op1 = ExtendedOperandAddress(m), op2 = ExtendedOperandAddress(n);
+        int sourceLength = (lengths >> 4) + 1;
+        int destLength = (lengths & 15) + 1;
+        int firstLength = selector == 8 || selector == 9 ? Reg(AL) + 1 : sourceLength;
+        byte? registers = m == 2 && n == 2 ? Fetch() : null;
+        ushort op1 = ExtendedOperandAddress(m, firstLength, true, registers);
+        ushort op2 = ExtendedOperandAddress(n, destLength, false, registers);
+        if (selector == 2) // C: set condition codes for destination - source.
+        {
+            SetRegPair(HX, PC);
+            BigInteger source = ReadSignedBigNumber(op1, sourceLength);
+            BigInteger dest = ReadSignedBigNumber(op2, destLength);
+            BigInteger sign = BigInteger.One << (Math.Max(sourceLength, destLength) * 8 - 1);
+            BigInteger mask = (sign << 1) - 1;
+            BigInteger result = dest - source;
+            BigInteger wrapped = result & mask;
+            BigInteger destSign = BigInteger.One << (destLength * 8 - 1);
+            flags = (byte)(((dest & mask) >= (source & mask) ? C : 0)
+                | (result < -destSign || result >= destSign ? I : 0)
+                | ((wrapped & sign) != 0 ? N : 0) | (wrapped.IsZero ? Z : 0));
+            return;
+        }
         if (selector == 8) // CTB/IBASECONV: base string to big number.
         {
-            int b = (Read8(op1) & 0x7F) + 2;
-            if (b < 2 || b > 36) b = 10;
+            int b = sourceLength + 1;
             int value = 0;
             ushort p = (ushort)(op1 + 1);
             while (p != 0)
@@ -2753,11 +2792,9 @@ public sealed class Cpu6
         }
         if (selector == 9) // CFB/OBASECONV: big number to formatted base string.
         {
-            int len = Reg(AL);
-            if (len <= 0) len = 1;
-            int b = (Read8(op1) & 0x7F) + 2;
-            if (b < 2 || b > 36) b = 10;
-            int value = ReadBigInt(op2, Math.Min(4, Math.Max(1, len)));
+            int len = firstLength;
+            int b = sourceLength + 1;
+            int value = ReadBigInt(op2, Math.Min(4, destLength));
             string digits = Convert.ToString(Math.Abs(value), b).ToUpperInvariant();
             if (value < 0) digits = "-" + digits;
             byte pad = Reg(BL);
