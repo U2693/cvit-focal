@@ -3323,7 +3323,7 @@ public sealed class Cpu6
             case 2: return (byte)hawkSectorAddress;
             case 3: return hawkWriteMask;
             case 4: return hawkStatus;
-            case 5: return hawkDriveStatus;
+            case 5: return HawkDriveStatus;
             case 8: return hawkCommand;
             default: return 0;
         }
@@ -3727,7 +3727,8 @@ public sealed class Cpu6
     public byte FloppyHead { get { return floppyHead; } }
     public byte HawkCommand { get { return hawkCommand; } }
     public byte HawkStatus { get { return hawkStatus; } }
-    public byte HawkDriveStatus { get { return hawkDriveStatus; } }
+    public byte HawkDriveStatus => (byte)((hawkDriveStatus & ~0x40) |
+        ((hawkWriteMask & (1 << (hawkUnit & 7))) != 0 ? 0x40 : 0));
     public byte HawkUnit { get { return hawkUnit; } }
     public ushort HawkSectorAddress { get { return hawkSectorAddress; } }
     public int HawkCylinder { get { return (hawkSectorAddress >> 5) & 0x7FF; } }

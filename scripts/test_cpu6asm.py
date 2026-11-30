@@ -330,6 +330,19 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.run_prog(prog, address=0x2000)
         self.assertEqual((regs["DX"], regs["AX"]), (0x1234, 0x5678))
 
+    def test_hawk_drive_status_reports_the_selected_platter_write_enable(self):
+        def prog(a):
+            a.ldab_i(1).stab_d(0xF143)
+            a.ldab_i(0).stab_d(0xF140).ldab_d(0xF145).stab_d(0x3000)
+            a.ldab_i(1).stab_d(0xF140).ldab_d(0xF145).stab_d(0x3001)
+            a.ldab_i(2).stab_d(0xF143).ldab_d(0xF145).stab_d(0x3002)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "hawk.img"
+            image.write_bytes(bytes(512))
+            _, out = self.run_prog(prog, ("--hawk0", str(image), "--hawk1", str(image), "--dump", "3000", "3"))
+        status = bytes.fromhex(re.search(r"^3000: (.*)$", out, re.M).group(1))
+        self.assertEqual([value & 0x40 for value in status], [0x40, 0, 0x40])
+
     def test_hawk_dma_uses_its_own_map_across_a_page_boundary(self):
         def prog(a):
             a.ldab_i(0x0A).stab_d(0x4000).ldab_i(0x12).stab_d(0x4001)
