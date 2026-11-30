@@ -163,6 +163,29 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.regs(lambda a: a.ldab_d(0xF208))
         self.assertEqual(regs["AX"], 0)
 
+    def test_or_memory_block(self):
+        def prog(a):
+            a.lda_i(0x8001).sta_d(0x3000).lda_i(0x3000)
+            a.raw(0x47, 0x6D, 0x01, 0x04, 0x0A, 0x00, 0x00)
+        _, out = self.run_prog(prog, ("--dump", "3000", "2"))
+        self.assertIn("3000: 84 0B", out)
+        self.assertIn("FLAGS=--N-", out)
+
+    def test_or_memory_block_length_from_al(self):
+        def prog(a):
+            a.lda_i(0x8001).sta_d(0x3000).lda_i(0x3000).xay().lda_i(1)
+            a.raw(0x67, 0x6D, 0x04, 0x0A, 0x60, 0x00)
+        _, out = self.run_prog(prog, ("--dump", "3000", "2"))
+        self.assertIn("3000: 84 0B", out)
+        self.assertIn("FLAGS=--N-", out)
+
+    def test_branch_on_front_panel_switch(self):
+        def prog(a):
+            a.lda_i(0).raw(0x1B, 0x03).lda_i(1)
+        off, _ = self.regs(prog, ("--sense", "0"))
+        on, _ = self.regs(prog, ("--sense", "A"))
+        self.assertEqual((off["AX"], on["AX"]), (1, 0))
+
     def test_mul_reg_reg_even_dst(self):          # MUL B,A: B*A -> A,B
         r, _ = self.regs(lambda a: a.lda_i(0x3003).ldb_i(6).mulu("B", "A"))
         self.assertEqual((r["AX"], r["BX"]), (0x0001, 0x2012))

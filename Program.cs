@@ -63,6 +63,12 @@ public static class BiscvitProgram
                 else if (a == "--regs") printRegs = true;
                 else if (a == "--watch" && i + 2 < args.Length) { cpu.WatchLo = Hex16(args[++i]); cpu.WatchHi = Hex16(args[++i]); }
                 else if (a == "--ram-kb" && i + 1 < args.Length) cpu.RamBytes = int.Parse(args[++i]) * 1024;
+                else if (a == "--sense" && i + 1 < args.Length)
+                {
+                    ushort sense = Hex16(args[++i]);
+                    if (sense > 15) throw new ArgumentException("--sense expects a hexadecimal mask from 0 to F");
+                    cpu.SenseSwitches = sense;
+                }
                 else if (a == "--dump") { dumps.Add((Hex16(args[++i]), Hex16(args[++i]))); }
                 else if (a == "--max" && i + 1 < args.Length) maxSteps = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else throw new ArgumentException("bad argument: " + a);
@@ -77,6 +83,7 @@ public static class BiscvitProgram
     static void Usage()
     {
         Console.WriteLine("usage: biscvit [--oracle-server] [--load file addr] [--pc addr] [--sp addr] [--boot-rom file] [--type text] [--trace] [--floppy-trace] [--ffc-linear-experimental] [--floppy image] [--hawk image|--hawk0 image] [--hawk1 image] [--boot-floppy] [--halt] [--run] [--regs] [--watch lo hi] [--ram-kb n] [--dump addr len] [--max n] [--bare-metal]");
+        Console.WriteLine("       front panel: --sense 0..F (hexadecimal switch mask)");
         Console.WriteLine("       floppy geometry: --floppy-sector-size n --floppy-sectors-per-track n --floppy-heads n --floppy-tracks n");
         Console.WriteLine("       Hawk geometry: --hawk-sector-size n --hawk-sector-stride n --hawk-sectors-per-track n --hawk-heads n --hawk-image-offset n");
         Console.WriteLine("TUI keys: terminal focus is normally console; F12 toggles MUX1 focus/overlay; F1 run/pause, F2 step, F3 100 steps, F4 clear HALT, F5 reset CPU, F6 breakpoint, F10 quit");
@@ -1299,6 +1306,7 @@ public sealed class Cpu6
     // I/O + boot-ROM window (logical F000-FFFF under the default map).  Nonexistent memory reads 0xFF.
     readonly byte[] mem = new byte[0x40000];
     public int RamBytes = 0x10000;
+    public int SenseSwitches { get; set; }
     public int WatchLo = -1, WatchHi = -1;   // --watch lo hi: log writes to this physical range
     ushort curPc;
     public byte MemStatus;                    // MSR: bit 7 is returned in the top bit of page-table reads (not driven yet)
@@ -1690,6 +1698,7 @@ public sealed class Cpu6
             case 7: t = (flags & N) == 0; break; // BP: branch on plus
             case 8: t = (flags & (N | Z)) == 0; break; // BGZ: not minus and not zero
             case 9: t = (flags & (N | Z)) != 0; break; // BLE: less-or-equal zero
+            case 10: case 11: case 12: case 13: t = (SenseSwitches & (1 << ((op & 15) - 10))) != 0; break;
             case 14: t = (flags & I) != 0; break;
             case 15: t = clockTick; clockTick = false; break; // BCK: branch if the clock ticked (and consume the tick)
             default: t = false; break;
@@ -2756,14 +2765,14 @@ public sealed class Cpu6
     }
 
     // 0x47 / 0x67 block instructions: 47 ssssmmnn ...  (see wiki OpC_40-4F).  67 takes its length-1 from AL.
-    //   sel 4 memcpy, 8 memcmp, 9 memset.  Operand modes: 0 direct address word, 1 indexed (regs byte + imm),
+    //   sel 4 memcpy, 6 bytewise OR, 8 memcmp, 9 memset.  Operand modes: 0 direct address word, 1 indexed (regs byte + imm),
     //   2 register (one byte: operand-1 reg in the high nibble, operand-2 reg in the low nibble),
     //   3 literal (inline bytes: `len` of them for memcpy/memcmp, one byte for memset).
     void MemOp()
     {
         byte ib = Fetch();
         int sel = ib >> 4, mm = (ib >> 2) & 3, nn = ib & 3;
-        if (sel != 4 && sel != 8 && sel != 9) { Unknown(); return; }
+        if (sel != 4 && sel != 6 && sel != 8 && sel != 9) { Unknown(); return; }
         int len = (op == 0x67 ? Reg(AL) : Fetch()) + 1;
         byte regs = (mm == 2 || nn == 2) ? Fetch() : (byte)0;
         ushort Operand(int mode, bool first, int inlineLen)
@@ -2784,6 +2793,18 @@ public sealed class Cpu6
         ushort ea1 = Operand(mm, true, sel == 9 ? 1 : len);
         ushort ea2 = Operand(nn, false, len);
         if (sel == 4) for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), Read8((ushort)(ea1 + i)));
+        else if (sel == 6)
+        {
+            int result = 0;
+            for (int i = 0; i < len; i++)
+            {
+                ushort destination = (ushort)(ea2 + i);
+                int value = Read8((ushort)(ea1 + i)) | Read8(destination);
+                Write8(destination, value);
+                result |= value;
+            }
+            Flag8(result, false, 0);
+        }
         else if (sel == 9) { byte v = Read8(ea1); for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), v); Flag8(v, false, 0); }
         else
         {
