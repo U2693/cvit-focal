@@ -185,6 +185,18 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.regs(prog)
         self.assertEqual(regs["AX"], 1)
 
+    def test_supervisor_call_packs_context_and_returns_handler_flags(self):
+        def prog(a):
+            a.ldab_i(0x71).stab_d(0x0100).lda_label("handler").sta_d(0x0101)
+            a.lda_i(0x3200).raw(0x5F, 0x60, 0x12, 0x34)
+            a.raw(0x06, 0x02).lda_i(0x8000).raw(0x66, 0x41).hlt()
+            a.label("handler").raw(0x95, 0xA8, 3).sta_d(0x4000)
+            a.lda_i(0x8000).raw(0x0F)
+        regs, out = self.run_prog(prog, ("--bare-metal", "--dump", "4000", "2"), address=0x2000)
+        self.assertEqual((regs["RT"], regs["SP"]), (0x1234, 0x3200))
+        self.assertIn("FLAGS=--N-", out)
+        self.assertIn("4000: 05 70", out)
+
     def test_or_memory_block(self):
         def prog(a):
             a.lda_i(0x8001).sta_d(0x3000).lda_i(0x3000)

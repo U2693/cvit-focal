@@ -1695,13 +1695,11 @@ public sealed class Cpu6
     void ServiceInterrupts()
     {
         if (!interruptsEnabled) return;
-        bool disk = hawkInterruptPending && hawkInterruptEnabled && dmaEnabled && dmaMode == 0 && ipl < 2;
+        bool disk = HawkDmaInterruptRequested();
         bool mux = muxInterruptPending && muxInterruptEnabled && muxInterruptLevel > ipl;
         if (!disk && !mux) return;
 
-        // READ.MSR presents the caller's IPL and page/DMA status to the interrupt microcode.
-        int validPageBit = (pageTable[(mmuMap << 5) | (PC >> 11)] & 0x80) == 0 ? 1 : 0;
-        int machineStatus = (ipl << 4) | 4 | validPageBit | (disk ? 8 : 0);
+        int machineStatus = MachineStatus(disk);
         SaveInterruptContext();
         ipl = (byte)(mux ? muxInterruptLevel : 2);
         ushort context = RegPair(GX);
@@ -1710,12 +1708,21 @@ public sealed class Cpu6
         interruptDepth++;
         Halted = false;
     }
+    bool HawkDmaInterruptRequested() =>
+        hawkInterruptPending && hawkInterruptEnabled && dmaEnabled && dmaMode == 0 && ipl < 2;
+
+    byte MachineStatus(bool dmaInterrupt)
+    {
+        int validPageBit = (pageTable[(mmuMap << 5) | (PC >> 11)] & 0x80) == 0 ? 1 : 0;
+        return (byte)((ipl << 4) | 4 | validPageBit | (dmaInterrupt ? 8 : 0));
+    }
+
+    byte ContextLowByte() =>
+        (byte)(mmuMap | ((flags & C) << 4) | ((flags & (N | Z)) << 5) | ((flags & I) << 2));
+
     void SaveInterruptContext()
     {
-        // C packs V/M/F/L above the current page-map number.
-        int context = (RegPair(GX) & 0xFF00) | mmuMap | ((flags & C) << 4)
-            | ((flags & N) << 5) | ((flags & Z) << 5) | ((flags & I) << 2);
-        SetRegPair(GX, (ushort)context);
+        SetRegPair(GX, (ushort)((RegPair(GX) & 0xFF00) | ContextLowByte()));
         SetRegPair(HX, PC);
     }
     void RestoreInterruptContext()
@@ -1910,25 +1917,33 @@ public sealed class Cpu6
     void Svc()
     {
         byte svc = Fetch();
-        if (svc == 0x40 && !BareMetal) { CvitConsoleSvc(); return; }
-        if (svc == 0x41) { DebugRegs(); return; }
-        if (svc == 0x42) { DebugDump(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x43) { DebugDisasm(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x44) { StartDebugDeposit(ReadDebugAddress(0x0800)); return; }
-        if (svc == 0x50) { StartCed(); return; }
-        if (svc == 0x51) { TypeSystemMember(); return; }
-        if (svc == 0x52 && !BareMetal) { CatalogSystem(); return; }
-        if (svc == 0x53) { PrintCvitStatus(); return; }
-        if (svc == 0x54) { StartKeyTrace(); return; }
-        if (svc == 0x55) { PrefixCommand(); return; }
-        if (svc == 0x56 && !BareMetal) { RunSystemMember(); return; }
-        if (svc == 0x57 && !BareMetal) { FocalLoad(); return; }
-        if (svc == 0x58 && !BareMetal) { FocalSave(); return; }
-        if (svc == 0x59) { PrintCvitPanel(); return; }
-        // Real SVC/JSYS (CenturionJS op_JSYS, wiki "JSYS"): push page-table map, IPL, X, then the argument; X <- PC;
-        // select map 0 and enter the system call handler at 0x0100.  RSV (0x0F) undoes it.
-        PushB((byte)mmuMap); PushB(ipl); Push(RegPair(RT)); SetRegPair(RT, PC); PushB(svc);
-        mmuMap = 0; jsysDepth++;
+        if (!BareMetal)
+        {
+            if (svc == 0x40) { CvitConsoleSvc(); return; }
+            if (svc == 0x41) { DebugRegs(); return; }
+            if (svc == 0x42) { DebugDump(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x43) { DebugDisasm(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x44) { StartDebugDeposit(ReadDebugAddress(0x0800)); return; }
+            if (svc == 0x50) { StartCed(); return; }
+            if (svc == 0x51) { TypeSystemMember(); return; }
+            if (svc == 0x52) { CatalogSystem(); return; }
+            if (svc == 0x53) { PrintCvitStatus(); return; }
+            if (svc == 0x54) { StartKeyTrace(); return; }
+            if (svc == 0x55) { PrefixCommand(); return; }
+            if (svc == 0x56) { RunSystemMember(); return; }
+            if (svc == 0x57) { FocalLoad(); return; }
+            if (svc == 0x58) { FocalSave(); return; }
+            if (svc == 0x59) { PrintCvitPanel(); return; }
+        }
+
+        // The caller's stack holds the argument, X and a packed context word.
+        PushB(ContextLowByte());
+        PushB(MachineStatus(HawkDmaInterruptRequested()));
+        Push(RegPair(RT));
+        SetRegPair(RT, PC);
+        PushB(svc);
+        flags = 0;
+        mmuMap = 0;
         PC = 0x0100;
     }
     string ReadCvitMemoryString(ushort p, int max = 256)
@@ -2026,15 +2041,19 @@ public sealed class Cpu6
         }
         Unknown();
     }
-    int jsysDepth;
     void PushB(byte v) { ushort sp = (ushort)(RegPair(SP) - 1); Write8(sp, v); SetRegPair(SP, sp); }
     byte PopB() { ushort sp = RegPair(SP); byte v = Read8(sp); SetRegPair(SP, (ushort)(sp + 1)); return v; }
     void ReturnSvc()
     {
-        PopB();                                   // the argument byte
-        ushort newX = Pop(); byte newIpl = PopB(); byte newMap = PopB();
-        PC = RegPair(RT); SetRegPair(RT, newX);
-        ipl = (byte)(newIpl & 15); mmuMap = newMap & 7; if (jsysDepth > 0) jsysDepth--;
+        SetRegPair(HX, PC);
+        PopB(); // Skip the argument.
+        ushort callerX = Pop();
+        byte callerStatus = PopB();
+        byte callerContext = PopB();
+        PC = RegPair(RT);
+        SetRegPair(RT, callerX);
+        ipl = (byte)(callerStatus >> 4);
+        mmuMap = callerContext & 7;
     }
     void DebugOut(string s) { foreach (char ch in s) Write8(0xF201, ch); }
     void CedDisplayOut(string s)
