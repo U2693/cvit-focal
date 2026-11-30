@@ -235,6 +235,23 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.run_prog(prog, address=0x2000)
         self.assertEqual((regs["DX"], regs["AX"]), (0x1234, 0x5678))
 
+    def test_hawk_dma_uses_its_own_map_across_a_page_boundary(self):
+        def prog(a):
+            a.ldab_i(0x0A).stab_d(0x4000).ldab_i(0x12).stab_d(0x4001)
+            a.raw(0x2E, 0x2C, 0x42, 0x40, 0x00)
+            a.raw(0x2E, 0x2C, 0x4A, 0x40, 0x01)
+            a.lda_i(0x47FF).dma_sad_a().lda_i(0xFFFB).dma_sct_a()
+            a.ldb_i(0x120A).raw(0x2F, 0x28).dma_sdv_0().dma_eab()
+            a.ldab_i(0).stab_d(0xF148)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "hawk.img"
+            image.write_bytes(bytes.fromhex("11 22 33 44") + bytes(508))
+            _, out = self.run_prog(prog, ("--hawk", str(image), "--dump", "57FF", "2",
+                                         "--dump", "9000", "3", "--dump", "47FF", "2"))
+        self.assertIn("57FF: 11 00", out)
+        self.assertIn("9000: 22 33 44", out)
+        self.assertIn("47FF: 00 00", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)
