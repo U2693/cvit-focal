@@ -252,6 +252,16 @@ class EmuTests(unittest.TestCase):
         self.assertIn("FLAGS=-IN-", out)
         self.assertIn("4000: 21 80 00 00", out)
 
+    def test_and_blocks_combines_bytes_and_preserves_link_and_fault(self):
+        def prog(a):
+            a.lda_i(0x80AA).sta_d(0x3000).lda_i(0x1234).xay().xaz()
+            a.raw(0x06, 0x02)
+            a.raw(0x47, 0x5C, 1, 0xFF, 0).u16(0x3000)
+        regs, out = self.run_prog(prog, ("--dump", "3000", "2"))
+        self.assertEqual((regs["DX"], regs["EX"]), (0x1234, 0x1234))
+        self.assertIn("3000: 80 00", out)
+        self.assertIn("FLAGS=CIN-", out)
+
     def test_compare_blocks_orders_unsigned_destination_against_source(self):
         def prog(a, value):
             a.lda_i(value).sta_d(0x3000).raw(0x06, 0x02)

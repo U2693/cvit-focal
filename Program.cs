@@ -3002,7 +3002,7 @@ public sealed class Cpu6
         int selector = spec >> 4;
         int sourceMode = (spec >> 2) & 3;
         int destMode = spec & 3;
-        if (selector != 0 && selector != 2 && selector != 4 && selector != 6 && selector != 8 && selector != 9)
+        if (selector != 0 && selector != 2 && selector != 4 && selector != 5 && selector != 6 && selector != 8 && selector != 9)
         {
             Unknown();
             return;
@@ -3049,13 +3049,15 @@ public sealed class Cpu6
             return;
         }
         if (selector == 4) for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
-        else if (selector == 6)
+        else if (selector == 5 || selector == 6)
         {
             int result = 0;
             for (int i = 0; i < length; i++)
             {
                 ushort destination = (ushort)(dest + i);
-                int value = Read8((ushort)(source + i)) | Read8(destination);
+                int sourceByte = Read8((ushort)(source + i));
+                int destByte = Read8(destination);
+                int value = selector == 5 ? sourceByte & destByte : sourceByte | destByte;
                 Write8(destination, value);
                 result |= value;
             }
