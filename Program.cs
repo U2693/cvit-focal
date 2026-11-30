@@ -2762,14 +2762,23 @@ public sealed class Cpu6
     {
         int pair = ((enc >> 4) & 14) >> 1;
         ushort ea = pair == 0 ? Fetch16() : (ushort)(RegPair(pair) + (short)Fetch16());
-        int n = (op == 0x32 || op == 0x33) ? 1 : (enc & 15) + 1;
+        if (op == 0x32)
+        {
+            int value = enc & 15;
+            // CLR reads the destination and writes the low byte first.
+            _ = Read16(ea);
+            Write8((ushort)(ea + 1), value);
+            Write8(ea, 0);
+            flags = (byte)(value == 0 ? Z : 0);
+            return;
+        }
+        int n = (enc & 15) + 1;
         ushort save = RegPair(AX);
         SetRegPair(AX, Read16(ea));
         switch (op)
         {
             case 0x30: AdjustWordRegister(AX, n); break;
             case 0x31: AdjustWordRegister(AX, -n); break;
-            case 0x32: SetRegPair(AX, 0); Flag16(0, false, 0); break;
             case 0x33: SetRegPair(AX, (ushort)Invert(RegPair(AX), 16, enc & 15)); break;
             case 0x34: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, n)); break;
             case 0x35: SetRegPair(AX, (ushort)ShiftLeft(RegPair(AX), 16, n)); break;

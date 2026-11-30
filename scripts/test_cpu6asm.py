@@ -566,6 +566,18 @@ class EmuTests(unittest.TestCase):
         r, _ = self.regs(prog)
         self.assertEqual(r["AX"], 0x1E + 1 + 4)
 
+    def test_clr_word_memory_writes_the_encoded_constant(self):
+        def prog(a):
+            a.lda_i(0xABCD).sta_d(0x3000).lda_i(0xCAFE).sta_d(0x3029)
+            a.ldb_i(0x3000).raw(0x06, 0x02)
+            a.raw(0x32, 0x1F).u16(0x3000)
+            a.raw(0x06, 0x02, 0x32, 0x32).u16(0x29)
+        regs, out = self.run_prog(prog, ("--dump", "3000", "2", "--dump", "3029", "2"))
+        self.assertEqual((regs["AX"], regs["BX"]), (0xCAFE, 0x3000))
+        self.assertIn("3000: 00 0F", out)
+        self.assertIn("3029: 00 02", out)
+        self.assertIn("FLAGS=----", out)
+
     def test_clr_register_with_value(self):              # CLR C,13 loads the constant
         r, _ = self.regs(lambda a: a.raw(0x32, 0xCD))
         self.assertEqual(r["GX"], 13)
