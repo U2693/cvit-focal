@@ -482,6 +482,14 @@ class EmuTests(unittest.TestCase):
         r, _ = self.regs(prog)
         self.assertEqual((r["AX"], r["BX"]), (0x1234, 0x5678))
 
+    def test_mvl_preserves_registers_and_flags(self):
+        def prog(a):
+            a.lda_i(0x4100).xay().ldb_i(0x4000).raw(0x06, 0x02)
+            a.lda_i(3).raw(0xF7)
+        regs, flags = self.regs(prog)
+        self.assertEqual((regs["AX"], regs["BX"], regs["DX"]), (3, 0x4000, 0x4100))
+        self.assertEqual((regs["HX"], flags), (0x010D, "CI--"))
+
     def test_str_direct_store(self):                     # D6 01 aaaa = STR A,[aaaa]
         def prog(a):
             a.lda_i(0x1234).raw(0xD6, 0x01).u16(0x4000).lda_i(0).lda_d(0x4000)

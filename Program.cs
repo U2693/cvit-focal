@@ -2652,13 +2652,13 @@ public sealed class Cpu6
         else { ushort d = Fetch16(); a = (ushort)(RegPair(l) + d); }
         Write16(a, RegPair(r));
     }
-    // MVL (0xF7): copy A+1 bytes from [B] to [Y]; afterwards B and Y have advanced and A = FFFF.
-    // The count convention (A = length-1) and the final register values are inferred, not verified.
+    // MVL (0xF7): copy A+1 bytes from [B] to [Y] and save the next PC in P.
     void Mvl()
     {
-        int n = RegPair(AX) + 1; ushort src = RegPair(BX), dst = RegPair(DX);
-        for (int i = 0; i < n; i++) Write8((ushort)(dst + i), Read8((ushort)(src + i)));
-        SetRegPair(BX, (ushort)(src + n)); SetRegPair(DX, (ushort)(dst + n)); SetRegPair(AX, 0xFFFF);
+        int length = RegPair(AX) + 1;
+        ushort source = RegPair(BX), dest = RegPair(DX);
+        SetRegPair(HX, PC);
+        for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
     }
     // 0x2E PageTable (MMU page file) instructions: 2E ssssmmnn, per the Centurion wiki (OpC_20-2F).
     // Page tables are stored (8 maps x 32 one-byte entries) but address translation is not modelled yet.
