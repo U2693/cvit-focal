@@ -240,6 +240,28 @@ class EmuTests(unittest.TestCase):
         self.assertIn("FLAGS=-IN-", out)
         self.assertIn("4000: 21 80 00 00", out)
 
+    def test_cvx_loads_and_relocates_a_binary_record(self):
+        def prog(a):
+            a.lda_i(0x4000).sta_d(0x3000)
+            a.raw(0x47, 0x00).u16(0x3000).u16("data")
+            a.raw(0x47, 0x00).u16(0x3000).u16("fixup").hlt()
+            a.label("data").raw(0x00, 0x02, 0x00, 0x10, 0x12, 0x34, 0xA8)
+            a.label("fixup").raw(0xFF, 0x02, 0x00, 0x10, 0x00, 0x10, 0xDF)
+        regs, out = self.run_prog(prog, ("--dump", "4010", "2"))
+        self.assertEqual(regs["AX"], 0x4010)
+        self.assertIn("4010: D2 24", out)
+        self.assertIn("FLAGS=----", out)
+
+    def test_cvx_bad_checksum_preserves_z_register(self):
+        def prog(a):
+            a.lda_i(0x4000).sta_d(0x3000).lda_i(0x4321).xaz()
+            a.raw(0x47, 0x00).u16(0x3000).u16("data").hlt()
+            a.label("data").raw(0x00, 0x01, 0x00, 0x10, 0x12, 0x00)
+        regs, out = self.run_prog(prog, ("--dump", "4010", "1"))
+        self.assertEqual(regs["EX"], 0x4321)
+        self.assertIn("4010: 12", out)
+        self.assertIn("FLAGS=-I-Z", out)
+
     def test_branch_on_front_panel_switch(self):
         def prog(a):
             a.lda_i(0).raw(0x1B, 0x03).lda_i(1)

@@ -2913,9 +2913,20 @@ public sealed class Cpu6
         int selector = spec >> 4;
         int sourceMode = (spec >> 2) & 3;
         int destMode = spec & 3;
-        if (selector != 2 && selector != 4 && selector != 6 && selector != 8 && selector != 9)
+        if (selector != 0 && selector != 2 && selector != 4 && selector != 6 && selector != 8 && selector != 9)
         {
             Unknown();
+            return;
+        }
+
+        if (selector == 0)
+        {
+            if (sourceMode == 3 || destMode == 3) { Unknown(); return; }
+            byte? cvxRegisters = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+            ushort baseWord = ExtendedOperandAddress(sourceMode, 2, true, cvxRegisters);
+            ushort record = ExtendedOperandAddress(destMode, 0, false, cvxRegisters);
+            SetRegPair(HX, PC);
+            ConvertExecutable(Read16(baseWord), record);
             return;
         }
 
@@ -2968,6 +2979,54 @@ public sealed class Cpu6
             for (; i < length; i++) { d = Read8((ushort)(source + i)) - Read8((ushort)(dest + i)); if (d != 0) break; }
             flags = (byte)(flags & ~(N | Z)); if (d == 0) flags |= Z; else if (d < 0) flags |= N;
         }
+    }
+
+    void ConvertExecutable(ushort baseAddress, ushort source)
+    {
+        int type = Read8(source++);
+        if (type == 0x80) // End of sector marker.
+        {
+            flags = C | Z;
+            SetRegPair(EX, source);
+            return;
+        }
+
+        int length = Read8(source++);
+        ushort offset = Read16(source);
+        source += 2;
+        ushort dest = (ushort)(baseAddress + offset);
+        SetRegPair(AX, dest);
+        int checksum = type + length + (offset >> 8) + (offset & 0xFF);
+        flags = 0;
+        if (type == 0)
+        {
+            for (int i = 0; i < length; i++)
+            {
+                byte value = Read8(source++);
+                checksum += value;
+                Write8((ushort)(dest + i), value);
+            }
+            if (length == 0) flags = Z;
+        }
+        else
+        {
+            if ((length & 1) != 0) { flags = I; return; }
+            // The relocation loop decrements its byte counter after each word.
+            int bytes = length == 0 ? 256 : length;
+            int relocation = (sbyte)type * dest;
+            for (int i = 0; i < bytes; i += 2)
+            {
+                ushort fixup = Read16(source);
+                source += 2;
+                checksum += (fixup >> 8) + (fixup & 0xFF);
+                ushort target = (ushort)(baseAddress + fixup);
+                Write16(target, Read16(target) + relocation);
+            }
+        }
+
+        checksum += Read8(source++);
+        if ((checksum & 0xFF) != 0) { flags = I | Z; return; }
+        SetRegPair(EX, source);
     }
 
     void Dma()
