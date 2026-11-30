@@ -1333,7 +1333,8 @@ public sealed class Cpu6
     int cedDisplayTerminal;
     int currentCvitDevice;
     string currentCvitPrefix = "/SYSTEM";
-    readonly Stack<InterruptFrame> interruptStack = new Stack<InterruptFrame>();
+    int interruptDepth;
+    bool interruptsEnabled;
     ushort dmaAddr, dmaCount;
     byte dmaMode;
     byte floppyCommand, floppyStatus = 1, floppyUnit, floppyTrack, floppySector, floppyHead;
@@ -1343,7 +1344,8 @@ public sealed class Cpu6
     byte[] ffcCommandBuffer = new byte[0];
     byte[] floppyImage, hawkImage;
     readonly byte[][] hawkImages = new byte[2][];
-    bool muxInterruptEnabled;
+    bool muxInterruptEnabled, muxInterruptPending;
+    int muxInterruptLevel, muxTransmitPending;
     string floppyPath, hawkPath;
     readonly string[] hawkPaths = new string[2];
     CvitFileSystem cvitFs;
@@ -1367,14 +1369,6 @@ public sealed class Cpu6
     public event Action<char> TerminalOutput;
     public event Action<char> Mux1Output;
 
-    struct InterruptFrame
-    {
-        public byte Ipl;
-        public ushort Pc;
-        public byte Flags;
-        public InterruptFrame(byte ipl, ushort pc, byte flags) { Ipl = ipl; Pc = pc; Flags = flags; }
-    }
-
     public Cpu6() { Reset(); }
     public void ClearHalt() { Halted = false; }
     public void Reset() { Reset(0x0100); }
@@ -1384,11 +1378,12 @@ public sealed class Cpu6
         flags = 0;
         ipl = 0;
         op = 0;
-        interruptStack.Clear();
+        interruptDepth = 0;
+        interruptsEnabled = false;
         dmaAddr = 0;
         dmaCount = 0;
         dmaMode = 0;
-        muxInterruptEnabled = false;
+        ResetMux();
         PC = pc;
         SetRegPair(SP, 0xFFFE);
         Halted = false;
@@ -1403,10 +1398,13 @@ public sealed class Cpu6
     {
         Array.Clear(mem, 0, mem.Length);
         byte[] initPt = InitPageTable(); Array.Copy(initPt, pageTable, initPt.Length);
-        terminalInput.Clear(); mux1Input.Clear(); interruptStack.Clear();
+        terminalInput.Clear(); mux1Input.Clear();
+        interruptDepth = 0;
+        interruptsEnabled = false;
         flags = 0; ipl = 0; op = 0; mmuMap = 0; MemStatus = 0; Halted = false;
         clockEnabled = false; clockTick = false; clockCycles = 0;
-        dmaAddr = dmaCount = 0; dmaMode = 0; muxInterruptEnabled = false;
+        dmaAddr = dmaCount = 0; dmaMode = 0;
+        ResetMux();
         PC = 0;
         RamBytes = Math.Max(RamBytes, 0x10000);
         if (state.ValueKind == JsonValueKind.Undefined || state.ValueKind == JsonValueKind.Null) return (byte[])mem.Clone();
@@ -1533,25 +1531,57 @@ public sealed class Cpu6
     byte ReadDev(ushort a)     // I/O + ROM window: physical 0x3F000-0x3FFFF (address given as F000-FFFF)
     {
         // Attached terminals assert CTS (bit 5). Idle UARTs keep TX ready.
-        if (a == 0xF200) return (byte)(0x22 | (terminalInput.Count != 0 ? 1 : 0));
-        if (a == 0xF201)
+        if (a >= 0xF200 && a <= 0xF207)
         {
-            if (terminalInput.Count != 0) return terminalInput.Dequeue();
-            return 0;
+            int port = (a - 0xF200) >> 1;
+            Queue<byte> input = port == 0 ? terminalInput : port == 1 ? mux1Input : null;
+            if ((a & 1) == 0)
+            {
+                if (muxTransmitPending != 0) RefreshMuxInterrupt();
+                return (byte)(0x02 | (input != null ? 0x20 : 0) | (input?.Count > 0 ? 1 : 0));
+            }
+            return ReadMuxInput(input);
         }
-        if (a == 0xF202) return (byte)(0x22 | (mux1Input.Count != 0 ? 1 : 0));
-        if (a == 0xF203)
-        {
-            if (mux1Input.Count != 0) return mux1Input.Dequeue();
-            return 0;
-        }
-        if (a == 0xF204 || a == 0xF206) return 0x02; // Unattached UARTs.
-        if (a >= 0xF204 && a <= 0xF209) return 0;
+        if (a == 0xF20F) return ReadMuxCause();
+        if (a >= 0xF208 && a <= 0xF20E) return 0;
         if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) return ReadHawkReg(a);
         if (a >= 0xF140 && a <= 0xF145) return ReadFloppyReg(a);
         if (a == 0xF800) return ffcResult;
         if (a == 0xF801) return ffcStatus;
         return mem[0x30000 | a];
+    }
+    byte ReadMuxInput(Queue<byte> input)
+    {
+        byte value = input != null && input.TryDequeue(out byte next) ? next : (byte)0;
+        RefreshMuxInterrupt();
+        return value;
+    }
+    void RefreshMuxInterrupt()
+    {
+        muxInterruptPending = muxTransmitPending != 0 ||
+            terminalInput.Count != 0 || mux1Input.Count != 0;
+    }
+    void ResetMux()
+    {
+        muxInterruptEnabled = false;
+        muxInterruptLevel = muxTransmitPending = 0;
+        RefreshMuxInterrupt();
+    }
+    byte ReadMuxCause()
+    {
+        if (!muxInterruptPending) return 0xFF;
+        muxInterruptPending = false;
+        if (terminalInput.Count != 0) return 0;
+        if (mux1Input.Count != 0) return 2;
+        for (int port = 0; port < 4; port++)
+        {
+            int bit = 1 << port;
+            if ((muxTransmitPending & bit) == 0) continue;
+            muxTransmitPending &= ~bit;
+            RefreshMuxInterrupt();
+            return (byte)(port * 2 + 1);
+        }
+        return 0xFF;
     }
     void Write8(ushort la, int v)
     {
@@ -1563,8 +1593,20 @@ public sealed class Cpu6
     }
     void WriteDev(ushort a, byte b)
     {
-        if (a == 0xF200 || a == 0xF202 || a >= 0xF204 && a <= 0xF209) return;
-        if (a == 0xF20A || a == 0xF20E) { muxInterruptEnabled = b != 0; mem[0x30000 | a] = b; return; } // MUX interrupt-ish enables used by WIPL
+        if (a >= 0xF200 && a <= 0xF20F)
+        {
+            switch (a)
+            {
+                case 0xF20A: muxInterruptLevel = b & 15; break;
+                case 0xF20C: muxTransmitPending |= b & 15; RefreshMuxInterrupt(); break;
+                case 0xF20D: muxInterruptEnabled = false; break;
+                case 0xF20E: muxInterruptEnabled = true; break;
+                case 0xF20F: ResetMux(); break;
+            }
+            if (a >= 0xF208 || (a & 1) == 0) return;
+            muxTransmitPending |= 1 << ((a - 0xF200) >> 1);
+            RefreshMuxInterrupt();
+        }
         if (a == 0xF201)
         {
             var h = TerminalOutput;
@@ -1647,19 +1689,32 @@ public sealed class Cpu6
 
     void ServiceInterrupts()
     {
-        if ((flags & I) == 0) return;
-        // Centurion MUX input is observed in WIPL as a level-6 interrupt.  The
-        // boot code installs the level's entry PC in interlevel register P/HX
-        // via SAR 6,P and then polls LAR 6,A for the character deposited by
-        // the interrupt routine.
-        if (!muxInterruptEnabled || terminalInput.Count == 0 || ipl >= 6) return;
-        ushort vector = ReadInterLevelPair(6, HX);
-        if (vector == 0 || ReadInterLevelPair(6, AX) != 0) return;
-        interruptStack.Push(new InterruptFrame(ipl, PC, flags));
-        ipl = 6;
-        PC = vector;
-        flags = (byte)(flags & unchecked((byte)~I));
+        if (!interruptsEnabled || !muxInterruptEnabled || !muxInterruptPending ||
+            muxInterruptLevel <= ipl) return;
+        // Save C/P in the current bank and resume the bank selected by the MUX.
+        SaveInterruptContext();
+        int previousLevel = ipl;
+        ipl = (byte)muxInterruptLevel;
+        ushort context = RegPair(GX);
+        SetRegPair(GX, (ushort)((previousLevel << 12) | ((SenseSwitches ^ 15) << 8) | (context & 0xFF)));
+        RestoreInterruptContext();
+        interruptDepth++;
         Halted = false;
+    }
+    void SaveInterruptContext()
+    {
+        // C packs V/M/F/L above the current page-map number.
+        int context = (RegPair(GX) & 0xFF00) | mmuMap | ((flags & C) << 4)
+            | ((flags & N) << 5) | ((flags & Z) << 5) | ((flags & I) << 2);
+        SetRegPair(GX, (ushort)context);
+        SetRegPair(HX, PC);
+    }
+    void RestoreInterruptContext()
+    {
+        int context = RegPair(GX);
+        flags = (byte)(((context >> 4) & C) | ((context >> 5) & (N | Z)) | ((context >> 2) & I));
+        mmuMap = context & 7;
+        PC = RegPair(HX);
     }
 
     void Low()
@@ -1671,17 +1726,15 @@ public sealed class Cpu6
             // fault/flag, and link.  Our storage names remain Z/N/I/C, so SF/RF
             // operate on I rather than N, while SL/RL operate on carry/link.
             case 0x02: flags |= I; break; case 0x03: flags &= unchecked((byte)~I); break;
-            // Meisaka's UMCPU6 core leaves EI/DI as no-ops in its deterministic
-            // instruction path; interrupt delivery is outside this core step.
-            case 0x04: break; case 0x05: break;
+            case 0x04: interruptsEnabled = true; break;
+            case 0x05: interruptsEnabled = false; break;
             case 0x06: flags |= C; break; case 0x07: flags &= unchecked((byte)~C); break;
             case 0x08: flags = (byte)(flags ^ C); break;
             case 0x09: PC = RegPair(RT); SetRegPair(RT, Pop()); break;
-            case 0x0A: ReturnInterrupt(restoreFlags: true); break;
-            case 0x0B: ReturnInterrupt(restoreFlags: false); break;
+            case 0x0A: ReturnInterrupt(); break;
             case 0x0D: SetRegPair(RT, PC); break;
             case 0x0E: break;
-            case 0x0F: ReturnInterrupt(restoreFlags: true); break;
+            case 0x0F: ReturnSvc(); break;
             default: Unknown(); break;
         }
     }
@@ -1700,22 +1753,20 @@ public sealed class Cpu6
             case 8: t = (flags & (N | Z)) == 0; break; // BGZ: not minus and not zero
             case 9: t = (flags & (N | Z)) != 0; break; // BLE: less-or-equal zero
             case 10: case 11: case 12: case 13: t = (SenseSwitches & (1 << ((op & 15) - 10))) != 0; break;
-            case 14: t = (flags & I) != 0; break;
+            case 14: t = interruptsEnabled; break;
             case 15: t = clockTick; clockTick = false; break; // BCK: branch if the clock ticked (and consume the tick)
             default: t = false; break;
         }
         sbyte off = unchecked((sbyte)Fetch()); if (t) PC = (ushort)(PC + off);
     }
 
-    void ReturnInterrupt(bool restoreFlags)
+    void ReturnInterrupt()
     {
-        if (op == 0x0F) { ReturnSvc(); return; }
-        if (interruptStack.Count == 0) { if (op == 0x0F) ipl = 15; return; }
-        InterruptFrame f = interruptStack.Pop();
-        PC = f.Pc;
-        ipl = f.Ipl;
-        if (restoreFlags) flags = f.Flags;
-        else flags |= I;
+        int previousLevel = RegPair(GX) >> 12;
+        SaveInterruptContext();
+        ipl = (byte)previousLevel;
+        RestoreInterruptContext();
+        if (interruptDepth > 0) interruptDepth--;
     }
     ushort Indexed(int size)
     {
@@ -1822,8 +1873,9 @@ public sealed class Cpu6
         int level = e >> 4, reg = e & 15;
         // Compatibility path for code that polls IL6(A) before it has enabled
         // the real interrupt path.
-        if (e == 0x60 && ReadInterLevelPair(6, AX) == 0 && terminalInput.Count != 0 && ((flags & I) == 0 || ReadInterLevelPair(6, HX) == 0))
-            WriteInterLevelWord(6, AX, terminalInput.Dequeue());
+        if (e == 0x60 && ReadInterLevelPair(6, AX) == 0 && terminalInput.Count != 0 &&
+            (!interruptsEnabled || ReadInterLevelPair(6, HX) == 0))
+            WriteInterLevelWord(6, AX, ReadMuxInput(terminalInput));
         SetRegPair(AX, ReadInterLevelWord(level, reg));
         Flag16(RegPair(AX), false, 0);
     }
@@ -3237,7 +3289,7 @@ public sealed class Cpu6
     public byte Ipl { get { return ipl; } }
     public int TerminalInputCount { get { return terminalInput.Count; } }
     public int Mux1InputCount { get { return mux1Input.Count; } }
-    public int InterruptDepth { get { return interruptStack.Count; } }
+    public int InterruptDepth { get { return interruptDepth; } }
     public ushort DmaAddr { get { return dmaAddr; } }
     public ushort DmaCount { get { return dmaCount; } }
     public byte DmaMode { get { return dmaMode; } }
@@ -3304,11 +3356,16 @@ public sealed class Cpu6
         if (debugDepositActive) DebugDepositKey(b);
         else if (cedActive) CedKey(b);
         else if (keyTraceActive) KeyTraceKey(b);
-        else terminalInput.Enqueue(b);
+        else
+        {
+            terminalInput.Enqueue(b);
+            RefreshMuxInterrupt();
+        }
     }
 
     public void QueueMux1Input(byte b)
     {
         mux1Input.Enqueue(b);
+        RefreshMuxInterrupt();
     }
 }

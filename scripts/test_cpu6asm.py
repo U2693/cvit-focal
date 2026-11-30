@@ -164,6 +164,27 @@ class EmuTests(unittest.TestCase):
         regs, _ = self.regs(lambda a: a.ldab_d(0xF208))
         self.assertEqual(regs["AX"], 0)
 
+    def test_mux_transmit_interrupt_restores_interrupted_context(self):
+        def prog(a):
+            a.lda_label("irq").raw(0xD7, 0x6E)
+            a.lda_i(0x0030).raw(0xD7, 0x6C)
+            a.ldab_i(6).stab_d(0xF20A).stab_d(0xF20E)
+            a.ldab_i(2).stab_d(0xF20C).raw(0x06).lda_i(0).raw(0x04)
+            a.bz("resumed").hlt()
+            a.label("resumed").lda_d(0x3000).ldbb_d(0xF20F).hlt()
+            a.label("irq").lda_i(0).ldab_d(0xF20F).sta_d(0x3000).raw(0x0A)
+        regs, out = self.run_prog(prog)
+        self.assertEqual((regs["AX"], regs["BX"]), (3, 0xFF))
+        self.assertIn("IPL=0", out)
+
+    def test_branch_on_interrupt_enable_is_independent_of_fault(self):
+        def prog(a):
+            a.lda_i(0).raw(0x02, 0x05, 0x1E, 0x04)
+            a.raw(0x03, 0x04, 0x1E, 0x01).hlt()
+            a.lda_i(1)
+        regs, _ = self.regs(prog)
+        self.assertEqual(regs["AX"], 1)
+
     def test_or_memory_block(self):
         def prog(a):
             a.lda_i(0x8001).sta_d(0x3000).lda_i(0x3000)
