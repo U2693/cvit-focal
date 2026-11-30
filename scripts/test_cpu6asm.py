@@ -201,6 +201,23 @@ class EmuTests(unittest.TestCase):
         self.assertIn("3000: 84 0B", out)
         self.assertIn("FLAGS=--N-", out)
 
+    def test_move_through_terminator(self):
+        def prog(a):
+            a.lda_i(0x2180).sta_d(0x3000).ldab_i(0xAE).stab_d(0x3002)
+            a.raw(0x47, 0x20, 0x04, 0xAE).u16(0x3000).u16(0x4000)
+        regs, out = self.run_prog(prog, ("--dump", "4000", "4"))
+        self.assertEqual((regs["DX"], regs["EX"]), (0x3002, 0x4002))
+        self.assertIn("4000: 21 80 AE 00", out)
+
+    def test_move_without_terminator_sets_fault(self):
+        def prog(a):
+            a.lda_i(0x2180).sta_d(0x3000).lda_i(0xAE01)
+            a.raw(0x67, 0x20).u16(0x3000).u16(0x4000)
+        regs, out = self.run_prog(prog, ("--dump", "4000", "4"))
+        self.assertEqual((regs["DX"], regs["EX"]), (0x3002, 0x4002))
+        self.assertIn("FLAGS=-IN-", out)
+        self.assertIn("4000: 21 80 00 00", out)
+
     def test_branch_on_front_panel_switch(self):
         def prog(a):
             a.lda_i(0).raw(0x1B, 0x03).lda_i(1)

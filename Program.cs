@@ -2861,52 +2861,66 @@ public sealed class Cpu6
         throw new InvalidOperationException($"unsupported bignum selector {selector:X} modes={m},{n} at ${(ushort)(PC - 1):X4}");
     }
 
-    // 0x47 / 0x67 block instructions: 47 ssssmmnn ...  (see wiki OpC_40-4F).  67 takes its length-1 from AL.
-    //   sel 4 memcpy, 6 bytewise OR, 8 memcmp, 9 memset.  Operand modes: 0 direct address word, 1 indexed (regs byte + imm),
-    //   2 register (one byte: operand-1 reg in the high nibble, operand-2 reg in the low nibble),
-    //   3 literal (inline bytes: `len` of them for memcpy/memcmp, one byte for memset).
+    // The 0x67 form takes the length from AL and, for MVV, the terminator from AH.
     void MemOp()
     {
-        byte ib = Fetch();
-        int sel = ib >> 4, mm = (ib >> 2) & 3, nn = ib & 3;
-        if (sel != 4 && sel != 6 && sel != 8 && sel != 9) { Unknown(); return; }
-        int len = (op == 0x67 ? Reg(AL) : Fetch()) + 1;
-        byte regs = (mm == 2 || nn == 2) ? Fetch() : (byte)0;
-        ushort Operand(int mode, bool first, int inlineLen)
+        byte spec = Fetch();
+        int selector = spec >> 4;
+        int sourceMode = (spec >> 2) & 3;
+        int destMode = spec & 3;
+        if (selector != 2 && selector != 4 && selector != 6 && selector != 8 && selector != 9)
         {
-            switch (mode)
-            {
-                case 0: return Fetch16();
-                case 1:
-                {
-                    byte rr = Fetch(); int r1 = rr >> 4, r2 = rr & 15;
-                    int imm = (r1 & 1) != 0 ? (short)Fetch16() : unchecked((sbyte)Fetch());
-                    return (ushort)(imm + RegPair(r1 >> 1) + ((r2 >> 1) != 0 ? RegPair(r2 >> 1) : 0));
-                }
-                case 2: return RegPair((first ? regs >> 4 : regs & 15) >> 1);
-                default: { ushort a = PC; PC += (ushort)inlineLen; return a; }
-            }
+            Unknown();
+            return;
         }
-        ushort ea1 = Operand(mm, true, sel == 9 ? 1 : len);
-        ushort ea2 = Operand(nn, false, len);
-        if (sel == 4) for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), Read8((ushort)(ea1 + i)));
-        else if (sel == 6)
+
+        int length = (op == 0x67 ? Reg(AL) : Fetch()) + 1;
+        byte terminator = 0;
+        if (selector == 2) terminator = op == 0x67 ? Reg(AH) : Fetch();
+        byte? registers = sourceMode == 2 && destMode == 2 ? Fetch() : null;
+        ushort source = ExtendedOperandAddress(sourceMode, selector == 9 ? 1 : length, true, registers);
+        ushort dest = ExtendedOperandAddress(destMode, length, false, registers);
+        SetRegPair(HX, PC);
+
+        if (selector == 2) // MVV: include the matching byte in the copy.
+        {
+            flags &= C | N;
+            for (int i = 0; i < length; i++)
+            {
+                byte value = Read8(source);
+                Write8(dest, value);
+                if (value == terminator)
+                {
+                    SetRegPair(DX, source);
+                    SetRegPair(EX, dest);
+                    return;
+                }
+                source++;
+                dest++;
+            }
+            flags |= I;
+            SetRegPair(DX, source);
+            SetRegPair(EX, dest);
+            return;
+        }
+        if (selector == 4) for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
+        else if (selector == 6)
         {
             int result = 0;
-            for (int i = 0; i < len; i++)
+            for (int i = 0; i < length; i++)
             {
-                ushort destination = (ushort)(ea2 + i);
-                int value = Read8((ushort)(ea1 + i)) | Read8(destination);
+                ushort destination = (ushort)(dest + i);
+                int value = Read8((ushort)(source + i)) | Read8(destination);
                 Write8(destination, value);
                 result |= value;
             }
             Flag8(result, false, 0);
         }
-        else if (sel == 9) { byte v = Read8(ea1); for (int i = 0; i < len; i++) Write8((ushort)(ea2 + i), v); Flag8(v, false, 0); }
+        else if (selector == 9) { byte v = Read8(source); for (int i = 0; i < length; i++) Write8((ushort)(dest + i), v); Flag8(v, false, 0); }
         else
         {
             int i = 0, d = 0;
-            for (; i < len; i++) { d = Read8((ushort)(ea1 + i)) - Read8((ushort)(ea2 + i)); if (d != 0) break; }
+            for (; i < length; i++) { d = Read8((ushort)(source + i)) - Read8((ushort)(dest + i)); if (d != 0) break; }
             flags = (byte)(flags & ~(N | Z)); if (d == 0) flags |= Z; else if (d < 0) flags |= N;
         }
     }
