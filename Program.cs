@@ -2694,7 +2694,7 @@ public sealed class Cpu6
     void Misc8()
     {
         int r = AL, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x22) { Reg(enc >> 4, enc & 15); Flag8(enc & 15, false, 0); return; } else if (op == 0x20 || op == 0x21 || (op >= 0x24 && op <= 0x27)) { r = enc >> 4; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 4; }
-        switch (op) { case 0x20: AdjustByteRegister(r, count); break; case 0x21: AdjustByteRegister(r, -count); break; case 0x22: Reg(r, 0); Flag8(0, false, 0); break; case 0x23: Reg(r, ~Reg(r)); Flag8(Reg(r), false, 0); break; case 0x24: Reg(r, ShiftRightArithmetic(Reg(r), 8, count)); break; case 0x25: while (count-- > 0) ShiftLeftFault8(r); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: AdjustByteRegister(AL, 1); break; case 0x29: AdjustByteRegister(AL, -1); break; case 0x2A: Reg(AL, 0); Flag8(0, false, 0); break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Shr8(AL); break; case 0x2D: Shl8(AL); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
+        switch (op) { case 0x20: AdjustByteRegister(r, count); break; case 0x21: AdjustByteRegister(r, -count); break; case 0x22: Reg(r, 0); Flag8(0, false, 0); break; case 0x23: Reg(r, ~Reg(r)); Flag8(Reg(r), false, 0); break; case 0x24: Reg(r, ShiftRightArithmetic(Reg(r), 8, count)); break; case 0x25: Reg(r, ShiftLeft(Reg(r), 8, count)); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: AdjustByteRegister(AL, 1); break; case 0x29: AdjustByteRegister(AL, -1); break; case 0x2A: Reg(AL, 0); Flag8(0, false, 0); break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Reg(AL, ShiftRightArithmetic(Reg(AL), 8, 1)); break; case 0x2D: Reg(AL, ShiftLeft(Reg(AL), 8, 1)); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
     }
     // INR/DCR/CLR/IVR/SRR/SLR/RRR/RLR (0x30-0x37) with an odd register nibble operate on a memory word:
     //   3x 1c aaaa      op [aaaa]            (nibble 1 = "A" slot = direct address)
@@ -2714,7 +2714,7 @@ public sealed class Cpu6
             case 0x32: SetRegPair(AX, 0); Flag16(0, false, 0); break;
             case 0x33: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break;
             case 0x34: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, n)); break;
-            case 0x35: while (n-- > 0) Shl16(AX); break;
+            case 0x35: SetRegPair(AX, (ushort)ShiftLeft(RegPair(AX), 16, n)); break;
             case 0x36: while (n-- > 0) Rrc16(AX); break;
             case 0x37: while (n-- > 0) Rlc16(AX); break;
         }
@@ -2724,7 +2724,7 @@ public sealed class Cpu6
     void Misc16()
     {
         int r = AX, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 0x10) != 0 && op <= 0x37) { MemRc(enc); return; } if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x32) { SetRegPair((enc >> 4) >> 1, (ushort)(enc & 15)); Flag16(enc & 15, false, 0); return; } else if (op == 0x33) r = (enc >> 4) >> 1; else if (op == 0x30 || op == 0x31 || (op >= 0x34 && op <= 0x37)) { r = (enc >> 4) >> 1; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 5; }
-        switch (op) { case 0x30: AdjustWordRegister(r, count); break; case 0x31: AdjustWordRegister(r, -count); break; case 0x32: SetRegPair(r, 0); Flag16(0, false, 0); break; case 0x33: SetRegPair(r, (ushort)~RegPair(r)); Flag16(RegPair(r), false, 0); break; case 0x34: SetRegPair(r, (ushort)ShiftRightArithmetic(RegPair(r), 16, count)); break; case 0x35: while (count-- > 0) ShiftLeftFault16(r); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: AdjustWordRegister(AX, 1); break; case 0x39: AdjustWordRegister(AX, -1); break; case 0x3A: SetRegPair(AX, 0); Flag16(0, false, 0); break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: Shr16(AX); break; case 0x3D: Shl16(AX); break; case 0x3E: AdjustWordRegister(RT, 1); break; case 0x3F: AdjustWordRegister(RT, -1); break; }
+        switch (op) { case 0x30: AdjustWordRegister(r, count); break; case 0x31: AdjustWordRegister(r, -count); break; case 0x32: SetRegPair(r, 0); Flag16(0, false, 0); break; case 0x33: SetRegPair(r, (ushort)~RegPair(r)); Flag16(RegPair(r), false, 0); break; case 0x34: SetRegPair(r, (ushort)ShiftRightArithmetic(RegPair(r), 16, count)); break; case 0x35: SetRegPair(r, (ushort)ShiftLeft(RegPair(r), 16, count)); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: AdjustWordRegister(AX, 1); break; case 0x39: AdjustWordRegister(AX, -1); break; case 0x3A: SetRegPair(AX, 0); Flag16(0, false, 0); break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, 1)); break; case 0x3D: SetRegPair(AX, (ushort)ShiftLeft(RegPair(AX), 16, 1)); break; case 0x3E: AdjustWordRegister(RT, 1); break; case 0x3F: AdjustWordRegister(RT, -1); break; }
     }
     void Alu8()
     {
@@ -3371,11 +3371,17 @@ public sealed class Cpu6
         SetRegPair(register, (ushort)Adjust(RegPair(register), 16, delta));
     void Add8(int d, int s) { int v = Reg(d) + Reg(s); Reg(d, v); Flag8(v, true, v & 0x100); } void Sub8(int d, int s) { int v = Reg(s) - Reg(d); Reg(d, v); Flag8(v, true, v >= 0 ? 1 : 0); } // dst = src - dst; L set when no borrow
     void And8(int d, int s) { int v = Reg(d) & Reg(s); Reg(d, v); Flag8(v, true, 0); } void Or8(int d, int s) { int v = Reg(d) | Reg(s); Reg(d, v); Flag8(v, true, 0); } void Xor8(int d, int s) { int v = Reg(d) ^ Reg(s); Reg(d, v); Flag8(v, true, 0); }
-    void SetShiftFlags(int value, int width, int fault, int link)
+    int ShiftLeft(int value, int width, int count)
     {
-        int mask = width == 8 ? 0xFF : 0xFFFF, sign = width == 8 ? 0x80 : 0x8000;
-        value &= mask; flags = (byte)((flags & 0x0F) | (fault != 0 ? I : 0) | (link != 0 ? C : 0));
-        if (value == 0) flags |= Z; if ((value & sign) != 0) flags |= N;
+        int sign = 1 << (width - 1);
+        int range = sign << 1;
+        long unsignedResult = (long)value << count;
+        long signedResult = (long)(value < sign ? value : value - range) << count;
+        int result = (int)(unsignedResult & (range - 1));
+        flags = (byte)(((unsignedResult & range) != 0 ? C : 0)
+            | (signedResult < -sign || signedResult >= sign ? I : 0)
+            | ((result & sign) != 0 ? N : 0) | (result == 0 ? Z : 0));
+        return result;
     }
     int ShiftRightArithmetic(int value, int width, int count)
     {
@@ -3385,12 +3391,10 @@ public sealed class Cpu6
             | (result < 0 ? N : 0) | (result == 0 ? Z : 0));
         return result;
     }
-    void ShiftLeftFault8(int r) { int v = Reg(r), link = (v >> 7) & 1; int fault = ((((v & 0x80) != 0 ? 0xFF : 0) ^ v) & 0x40) != 0 ? 1 : 0; v <<= 1; Reg(r, v); SetShiftFlags(v, 8, fault, link); }
-    void Shl8(int r) { ShiftLeftFault8(r); } void Shr8(int r) { int v = Reg(r); Reg(r, v >> 1); Flag8(v >> 1, true, v & 1); } void Rlc8(int r) { int v = Reg(r); int c = v & 0x80; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFF; Reg(r, v); Flag8(v, true, c); } void Rrc8(int r) { int v = Reg(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x80 : 0); Reg(r, v); Flag8(v, true, c); }
+    void Rlc8(int r) { int v = Reg(r); int c = v & 0x80; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFF; Reg(r, v); Flag8(v, true, c); } void Rrc8(int r) { int v = Reg(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x80 : 0); Reg(r, v); Flag8(v, true, c); }
     void Add16(int d, int s) { int v = RegPair(d) + RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, v & 0x10000); } void Sub16(int d, int s) { int v = RegPair(s) - RegPair(d); SetRegPair(d, (ushort)v); Flag16(v, true, v >= 0 ? 1 : 0); }
     void And16(int d, int s) { int v = RegPair(d) & RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Or16(int d, int s) { int v = RegPair(d) | RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Xor16(int d, int s) { int v = RegPair(d) ^ RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); }
-    void ShiftLeftFault16(int r) { int v = RegPair(r), link = (v >> 15) & 1; int fault = ((((v & 0x8000) != 0 ? 0xFFFF : 0) ^ v) & 0x4000) != 0 ? 1 : 0; v <<= 1; SetRegPair(r, (ushort)v); SetShiftFlags(v, 16, fault, link); }
-    void Shl16(int r) { ShiftLeftFault16(r); } void Shr16(int r) { int v = RegPair(r); SetRegPair(r, (ushort)(v >> 1)); Flag16(v >> 1, true, v & 1); } void Rlc16(int r) { int v = RegPair(r); int c = v & 0x8000; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFFFF; SetRegPair(r, (ushort)v); Flag16(v, true, c); } void Rrc16(int r) { int v = RegPair(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x8000 : 0); SetRegPair(r, (ushort)v); Flag16(v, true, c); }
+    void Rlc16(int r) { int v = RegPair(r); int c = v & 0x8000; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFFFF; SetRegPair(r, (ushort)v); Flag16(v, true, c); } void Rrc16(int r) { int v = RegPair(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x8000 : 0); SetRegPair(r, (ushort)v); Flag16(v, true, c); }
 
     void Unknown() { throw new InvalidOperationException(String.Format("unknown/unsupported opcode {0:X2} near {1:X4} next={2:X2} {3:X2} {4:X2} {5:X2} {6:X2} {7:X2}", op, (ushort)(PC - 1), Peek(PC), Peek((ushort)(PC + 1)), Peek((ushort)(PC + 2)), Peek((ushort)(PC + 3)), Peek((ushort)(PC + 4)), Peek((ushort)(PC + 5)))); }
     string FlagString() { char[] s = new char[] { '-', '-', '-', '-' }; if ((flags & C) != 0) s[0] = 'C'; if ((flags & I) != 0) s[1] = 'I'; if ((flags & N) != 0) s[2] = 'N'; if ((flags & Z) != 0) s[3] = 'Z'; return new string(s); }

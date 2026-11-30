@@ -158,6 +158,12 @@ class EmuTests(unittest.TestCase):
         regs, flags = self.regs(lambda a: a.ldb_i(0x8001).raw(0x06, 0x34, 0x21))
         self.assertEqual((regs["BX"], flags), (0xE000, "--N-"))
 
+    def test_accumulator_shifts_set_fresh_link_and_keep_right_shift_sign(self):
+        regs, flags = self.regs(lambda a: a.raw(0x06, 0x02).lda_i(0).raw(0x2D))
+        self.assertEqual((regs["AX"], flags), (0, "---Z"))
+        regs, flags = self.regs(lambda a: a.raw(0x02).lda_i(0x80).raw(0x2C))
+        self.assertEqual((regs["AX"], flags), (0xC0, "-IN-"))
+
     def test_increment_and_decrement_preserve_link(self):
         regs, flags = self.regs(lambda a: a.lda_i(2).raw(0x07, 0x21, 0x10))
         self.assertEqual((regs["AX"], flags), (1, "----"))
