@@ -323,6 +323,18 @@ class EmuTests(unittest.TestCase):
         self.assertIn("4000: 01", out)
         self.assertIn("IPL=0", out)
 
+    def test_bad_page_write_traps_after_the_bus_write(self):
+        def prog(a):
+            a.lda_label("abort").raw(0xD7, 0xFE)
+            a.ldab_i(0x8A).stab_d(0x3000).raw(0x2E, 0x2C, 0x40, 0x30, 0)
+            a.ldab_i(0x6A).stab_d(0x4000)
+            a.lda_i(0).ldab_d(0x5000).hlt()
+            a.label("abort").stab_d(0x6000).raw(0x0A)
+        regs, out = self.run_prog(prog, ("--dump", "6000", "1"))
+        self.assertEqual(regs["AX"], 0x6A)
+        self.assertIn("6000: 02", out)
+        self.assertIn("IPL=0", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)

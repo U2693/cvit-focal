@@ -1587,12 +1587,21 @@ public sealed class Cpu6
         }
         return 0xFF;
     }
-    void Write8(ushort la, int v)
+    sealed class PageWriteAbort : Exception { }
+
+    void Write8(ushort la, int v, bool trapBadPage = true)
     {
         byte b = (byte)v;
         int phys = Phys(la);
         if (WatchLo >= 0 && phys >= WatchLo && phys <= WatchHi) Console.Error.WriteLine("WATCH {0:X5} <= {1:X2}  pc={2:X4} (logical {3:X4}) ipl={4:X}", phys, b, curPc, la, ipl);
-        if (phys < 0x3F000) { if (phys < RamBytes) mem[phys] = b; return; }
+        if (phys < 0x3F000)
+        {
+            if (phys < RamBytes) mem[phys] = b;
+            // The bus write precedes the CPU6 bad-page abort.
+            if (trapBadPage && (pageTable[(mmuMap << 5) | (la >> 11)] & 0x80) != 0)
+                throw new PageWriteAbort();
+            return;
+        }
         WriteDev((ushort)phys, b);
     }
     void WriteDev(ushort a, byte b)
@@ -1688,7 +1697,19 @@ public sealed class Cpu6
         if (clockEnabled && ++clockCycles >= ClockPeriod) { clockCycles = 0; clockTick = true; }
         ushort oldpc = PC; curPc = oldpc; op = Fetch();
         if (Trace) Console.Error.WriteLine("{0:X4}: {1:X2} {2} AX={3:X4} BX={4:X4} RT={5:X4} DX={6:X4} EX={7:X4} SP={8:X4} GX={9:X4} HX={10:X4}", oldpc, op, FlagString(), RegPair(AX), RegPair(BX), RegPair(RT), RegPair(DX), RegPair(EX), RegPair(SP), RegPair(GX), RegPair(HX));
-        if (op < 0x10) Low(); else if (op < 0x20) Branch(); else if (op < 0x30) Misc8(); else if (op < 0x40) Misc16(); else if (op < 0x50) Alu8(); else if (op < 0x60) Alu16(); else if (op == 0x66) Svc(); else if (op == 0x67) MemOp(); else if (op < 0x70) Rt(); else if (op < 0x80) Jump(); else LoadStore();
+        try
+        {
+            if (op < 0x10) Low(); else if (op < 0x20) Branch(); else if (op < 0x30) Misc8(); else if (op < 0x40) Misc16(); else if (op < 0x50) Alu8(); else if (op < 0x60) Alu16(); else if (op == 0x66) Svc(); else if (op == 0x67) MemOp(); else if (op < 0x70) Rt(); else if (op < 0x80) Jump(); else LoadStore();
+        }
+        catch (PageWriteAbort)
+        {
+            if (ipl == 15) Halted = true;
+            else
+            {
+                EnterInterrupt(15, MachineStatus(HawkDmaInterruptRequested()));
+                Reg(AL, 2);
+            }
+        }
     }
 
     void ServiceInterrupts()
@@ -1698,9 +1719,13 @@ public sealed class Cpu6
         bool mux = muxInterruptPending && muxInterruptEnabled && muxInterruptLevel > ipl;
         if (!disk && !mux) return;
 
-        int machineStatus = MachineStatus(disk);
+        EnterInterrupt(mux ? muxInterruptLevel : 2, MachineStatus(disk));
+    }
+
+    void EnterInterrupt(int level, byte machineStatus)
+    {
         SaveInterruptContext();
-        ipl = (byte)(mux ? muxInterruptLevel : 2);
+        ipl = (byte)level;
         ushort context = RegPair(GX);
         SetRegPair(GX, (ushort)((machineStatus << 8) | (context & 0xFF)));
         RestoreInterruptContext();
@@ -3439,7 +3464,7 @@ public sealed class Cpu6
     public void SetByName(string name, ushort v) { name = name.ToLowerInvariant(); if (name == "pc") PC = v; else if (name == "ax") SetRegPair(AX, v); else if (name == "bx") SetRegPair(BX, v); else if (name == "rt") SetRegPair(RT, v); else if (name == "dx") SetRegPair(DX, v); else if (name == "ex") SetRegPair(EX, v); else if (name == "sp") SetRegPair(SP, v); else if (name == "gx") SetRegPair(GX, v); else if (name == "hx") SetRegPair(HX, v); else throw new ArgumentException("unknown register " + name); }
     public ushort GetRegPair(int r) { return RegPair(r); }
     public byte Peek(ushort a) { int p = Phys(a); return p >= 0x3F000 ? mem[0x30000 | (p & 0xFFFF)] : p < RamBytes ? mem[p] : (byte)0xFF; }
-    public void Poke(ushort a, byte v) { Write8(a, v); }
+    public void Poke(ushort a, byte v) { Write8(a, v, trapBadPage: false); }
     public string Flags { get { return FlagString(); } }
     public byte Ipl { get { return ipl; } }
     public int TerminalInputCount { get { return terminalInput.Count; } }
