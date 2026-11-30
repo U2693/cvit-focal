@@ -3000,9 +3000,14 @@ public sealed class Cpu6
         else if (selector == 9) { byte v = Read8(source); for (int i = 0; i < length; i++) Write8((ushort)(dest + i), v); Flag8(v, false, 0); }
         else
         {
-            int i = 0, d = 0;
-            for (; i < length; i++) { d = Read8((ushort)(source + i)) - Read8((ushort)(dest + i)); if (d != 0) break; }
-            flags = (byte)(flags & ~(N | Z)); if (d == 0) flags |= Z; else if (d < 0) flags |= N;
+            int comparison = 0;
+            for (int i = 0; i < length; i++)
+            {
+                int sourceByte = Read8((ushort)(source + i));
+                comparison = Read8((ushort)(dest + i)) - sourceByte;
+                if (comparison != 0) break;
+            }
+            flags = (byte)((flags & (C | I)) | (comparison < 0 ? N : 0) | (comparison == 0 ? Z : 0));
         }
     }
 

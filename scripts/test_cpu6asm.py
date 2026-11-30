@@ -252,6 +252,14 @@ class EmuTests(unittest.TestCase):
         self.assertIn("FLAGS=-IN-", out)
         self.assertIn("4000: 21 80 00 00", out)
 
+    def test_compare_blocks_orders_unsigned_destination_against_source(self):
+        def prog(a, value):
+            a.lda_i(value).sta_d(0x3000).raw(0x06, 0x02)
+            a.raw(0x47, 0x8C, 0x01, 0x00, 0x80).u16(0x3000)
+        for dest, expected in [(0x00FF, "CI--"), (0x0000, "CIN-"), (0x0080, "CI-Z")]:
+            _, flags = self.regs(lambda a: prog(a, dest))
+            self.assertEqual(flags, expected)
+
     def test_cvx_loads_and_relocates_a_binary_record(self):
         def prog(a):
             a.lda_i(0x4000).sta_d(0x3000)
