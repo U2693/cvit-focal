@@ -15,7 +15,6 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
-using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
@@ -2818,11 +2817,37 @@ public sealed class Cpu6
         return v;
     }
 
-    BigInteger ReadSignedBigNumber(ushort address, int length)
+    void BigNumberArithmetic(ushort source, int sourceLength, ushort dest, int destLength,
+                             bool subtract, bool store)
     {
-        Span<byte> bytes = stackalloc byte[length];
-        for (int i = 0; i < length; i++) bytes[i] = Read8((ushort)(address + i));
-        return new BigInteger(bytes, isBigEndian: true);
+        int width = Math.Max(sourceLength, destLength);
+        int sourceByte = 0, destByte = 0, result = 0, destSignExtension = 0;
+        int sourceMask = subtract ? 0xFF : 0;
+        int carry = subtract ? 1 : 0;
+        bool overflow = false, zero = true;
+        // The original instruction reads and writes from the low byte up.
+        // This matters when a destination byte aliases an unread source byte.
+        for (int i = 1; i <= width; i++)
+        {
+            int sourceIndex = sourceLength - i;
+            int destIndex = destLength - i;
+            sourceByte = sourceIndex >= 0 ? Read8((ushort)(source + sourceIndex))
+                : ((sourceByte & 0x80) != 0 ? 0xFF : 0);
+            destByte = destIndex >= 0 ? Read8((ushort)(dest + destIndex))
+                : ((destByte & 0x80) != 0 ? 0xFF : 0);
+
+            int sum = destByte + (sourceByte ^ sourceMask) + carry;
+            result = sum & 0xFF;
+            carry = sum >> 8;
+            zero &= result == 0;
+            if (store && destIndex >= 0) Write8((ushort)(dest + destIndex), result);
+            if (destIndex == 0) destSignExtension = (result & 0x80) != 0 ? 0xFF : 0;
+            if (destIndex < 0 && result != destSignExtension) overflow = true;
+        }
+
+        overflow |= (~(sourceByte ^ sourceMask ^ destByte) & (destByte ^ result) & 0x80) != 0;
+        flags = (byte)((carry != 0 ? C : 0) | (overflow ? I : 0)
+            | ((result & 0x80) != 0 ? N : 0) | (zero ? Z : 0));
     }
 
     void BigNum()
@@ -2836,19 +2861,11 @@ public sealed class Cpu6
         byte? registers = m == 2 && n == 2 ? Fetch() : null;
         ushort op1 = ExtendedOperandAddress(m, firstLength, true, registers);
         ushort op2 = ExtendedOperandAddress(n, destLength, false, registers);
-        if (selector == 2) // C: set condition codes for destination - source.
+        if (selector <= 2) // A adds, S subtracts and C sets flags without storing.
         {
             SetRegPair(HX, PC);
-            BigInteger source = ReadSignedBigNumber(op1, sourceLength);
-            BigInteger dest = ReadSignedBigNumber(op2, destLength);
-            BigInteger sign = BigInteger.One << (Math.Max(sourceLength, destLength) * 8 - 1);
-            BigInteger mask = (sign << 1) - 1;
-            BigInteger result = dest - source;
-            BigInteger wrapped = result & mask;
-            BigInteger destSign = BigInteger.One << (destLength * 8 - 1);
-            flags = (byte)(((dest & mask) >= (source & mask) ? C : 0)
-                | (result < -destSign || result >= destSign ? I : 0)
-                | ((wrapped & sign) != 0 ? N : 0) | (wrapped.IsZero ? Z : 0));
+            BigNumberArithmetic(op1, sourceLength, op2, destLength,
+                subtract: selector != 0, store: selector != 2);
             return;
         }
         if (selector == 8) // CTB/IBASECONV: base string to big number.

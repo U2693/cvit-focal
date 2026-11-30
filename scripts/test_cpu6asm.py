@@ -310,6 +310,22 @@ class EmuTests(unittest.TestCase):
         _, flags = self.regs(lambda a: a.raw(0x46, 0xFF, 0x2F).db(high, bytes(16)))
         self.assertEqual(flags, "--N-")
 
+    def test_bignum_subtract_reads_overlapping_operands_low_byte_first(self):
+        def prog(a):
+            a.lda_i(0x1001).sta_d(0x3000).ldab_i(2).stab_d(0x3002)
+            a.raw(0x46, 0x11, 0x10).u16(0x3001).u16(0x3000)
+        _, out = self.run_prog(prog, ("--dump", "3000", "3"))
+        self.assertIn("3000: 10 FF 02", out)
+        self.assertIn("FLAGS=----", out)
+
+    def test_bignum_add_sets_overflow_when_result_exceeds_destination(self):
+        def prog(a):
+            a.ldab_i(0x80).stab_d(0x3000)
+            a.raw(0x46, 0x10, 0x0C, 0xFF, 0xFF).u16(0x3000)
+        _, out = self.run_prog(prog, ("--dump", "3000", "1"))
+        self.assertIn("3000: 7F", out)
+        self.assertIn("FLAGS=CIN-", out)
+
     def test_mul_reg_reg_even_dst(self):          # MUL B,A: B*A -> A,B
         r, _ = self.regs(lambda a: a.lda_i(0x3003).ldb_i(6).mulu("B", "A"))
         self.assertEqual((r["AX"], r["BX"]), (0x0001, 0x2012))
