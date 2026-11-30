@@ -467,6 +467,15 @@ class EmuTests(unittest.TestCase):
         self.assertIn("3000: C8", out)
         self.assertIn("FLAGS=-IN-", out)
 
+    def test_bignum_zero_add_sign_extends_and_reports_truncation(self):
+        def prog(a):
+            a.lda_i(0xABCD).sta_d(0x3000).sta_d(0x3002)
+            a.raw(0x46, 0x01, 0x3C, 0x81).u16(0x3000)
+            a.raw(0x46, 0x10, 0x3C).u16(0x0100).u16(0x3003)
+        _, out = self.run_prog(prog, ("--dump", "3000", "4"))
+        self.assertIn("3000: FF 81 AB 00", out)
+        self.assertIn("FLAGS=-I--", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)

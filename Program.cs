@@ -2900,7 +2900,7 @@ public sealed class Cpu6
     }
 
     void BigNumberArithmetic(ushort source, int sourceLength, ushort dest, int destLength,
-                             bool subtract, bool store)
+                             bool subtract, bool store, bool zeroDestination)
     {
         int width = Math.Max(sourceLength, destLength);
         int sourceByte = 0, destByte = 0, result = 0, destSignExtension = 0;
@@ -2917,6 +2917,7 @@ public sealed class Cpu6
                 : ((sourceByte & 0x80) != 0 ? 0xFF : 0);
             destByte = destIndex >= 0 ? Read8((ushort)(dest + destIndex))
                 : ((destByte & 0x80) != 0 ? 0xFF : 0);
+            if (zeroDestination) destByte = 0;
 
             int sum = destByte + (sourceByte ^ sourceMask) + carry;
             result = sum & 0xFF;
@@ -2943,11 +2944,12 @@ public sealed class Cpu6
         byte? registers = m == 2 && n == 2 ? Fetch() : null;
         ushort op1 = ExtendedOperandAddress(m, firstLength, true, registers);
         ushort op2 = ExtendedOperandAddress(n, destLength, false, registers);
-        if (selector <= 2) // A adds, S subtracts and C sets flags without storing.
+        if (selector <= 4) // A, S, C, ZAD and ZSU
         {
             SetRegPair(HX, PC);
             BigNumberArithmetic(op1, sourceLength, op2, destLength,
-                subtract: selector != 0, store: selector != 2);
+                subtract: selector == 1 || selector == 2 || selector == 4,
+                store: selector != 2, zeroDestination: selector >= 3);
             return;
         }
         if (selector >= 5 && selector <= 7) // M, D, DRM
