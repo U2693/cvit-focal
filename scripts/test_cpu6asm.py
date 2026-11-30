@@ -174,6 +174,12 @@ class EmuTests(unittest.TestCase):
         regs, flags = self.regs(lambda a: a.lda_i(0x7FF0).raw(0x07, 0x30, 0x0F))
         self.assertEqual((regs["AX"], flags), (0x8000, "-IN-"))
 
+    def test_invert_with_immediate_adds_the_encoded_value(self):
+        regs, flags = self.regs(lambda a: a.lda_i(0xFFF1).raw(0x33, 0x02))
+        self.assertEqual((regs["AX"], flags), (0x0010, "----"))
+        regs, flags = self.regs(lambda a: a.lda_i(0).raw(0x23, 0x12))
+        self.assertEqual((regs["AX"], flags), (1, "C---"))
+
     def test_mux_terminal_status_addresses(self):
         regs, _ = self.regs(lambda a: a.ldab_d(0xF200).ldbb_d(0xF202))
         self.assertEqual((regs["AX"], regs["BX"]), (0x22, 0x22))
