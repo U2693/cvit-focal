@@ -681,6 +681,15 @@ class EmuTests(unittest.TestCase):
         r, _ = self.regs(lambda a: a.raw(0x32, 0xCD))
         self.assertEqual(r["GX"], 13)
 
+    def test_clr_register_replaces_the_condition_codes(self):
+        def prog(a):
+            a.lda_i(0xABCD).ldb_i(0x1234).raw(0x06, 0x02, 0x22, 0x32)
+            a.raw(0x6F).u16(0x3000).raw(0x06, 0x02, 0x3A)
+        regs, out = self.run_prog(prog, ("--sense", "F", "--dump", "3000", "1"))
+        self.assertEqual((regs["AX"], regs["BX"]), (0, 0x1202))
+        self.assertIn("3000: 00", out)
+        self.assertIn("FLAGS=---Z", out)
+
     def test_mvl_copies_a_plus_one_bytes(self):          # F7: copy A+1 bytes from [B] to [Y]
         def prog(a):
             a.raw(0x47, 0x4C, 0x03, 0x12, 0x34, 0x56, 0x78).u16(0x4000)
