@@ -1339,6 +1339,7 @@ public sealed class Cpu6
     bool interruptsEnabled;
     ushort dmaAddr, dmaCount;
     byte dmaMode, dmaMap;
+    bool dmaEnabled, hawkInterruptEnabled, hawkInterruptPending;
     byte floppyCommand, floppyStatus = 1, floppyUnit, floppyTrack, floppySector, floppyHead;
     byte ffcCommand, ffcStatus = 1, ffcResult;
     byte hawkUnit, hawkWriteMask, hawkCommand, hawkStatus, hawkDriveStatus = 0x3F;
@@ -1385,6 +1386,7 @@ public sealed class Cpu6
         dmaAddr = 0;
         dmaCount = 0;
         dmaMode = dmaMap = 0;
+        dmaEnabled = hawkInterruptEnabled = hawkInterruptPending = false;
         ResetMux();
         PC = pc;
         SetRegPair(SP, 0xFFFE);
@@ -1406,6 +1408,7 @@ public sealed class Cpu6
         flags = 0; ipl = 0; op = 0; mmuMap = 0; MemStatus = 0; Halted = false;
         clockEnabled = false; clockTick = false; clockCycles = 0;
         dmaAddr = dmaCount = 0; dmaMode = dmaMap = 0;
+        dmaEnabled = hawkInterruptEnabled = hawkInterruptPending = false;
         ResetMux();
         PC = 0;
         RamBytes = Math.Max(RamBytes, 0x10000);
@@ -1546,7 +1549,7 @@ public sealed class Cpu6
         }
         if (a == 0xF20F) return ReadMuxCause();
         if (a >= 0xF208 && a <= 0xF20E) return 0;
-        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) return ReadHawkReg(a);
+        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF14F) return ReadHawkReg(a);
         if (a >= 0xF140 && a <= 0xF145) return ReadFloppyReg(a);
         if (a == 0xF800) return ffcResult;
         if (a == 0xF801) return ffcStatus;
@@ -1630,7 +1633,7 @@ public sealed class Cpu6
             if (h != null) h((char)b);
             return;
         }
-        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) { WriteHawkReg(a, b); return; }
+        if (AnyHawkMounted && a >= 0xF140 && a <= 0xF14F) { WriteHawkReg(a, b); return; }
         if (a >= 0xF140 && a <= 0xF145) { WriteFloppyReg(a, b); return; }
         if (a == 0xF800) { WriteFfcCommand(b); return; }
         mem[0x30000 | a] = b;
@@ -1691,14 +1694,18 @@ public sealed class Cpu6
 
     void ServiceInterrupts()
     {
-        if (!interruptsEnabled || !muxInterruptEnabled || !muxInterruptPending ||
-            muxInterruptLevel <= ipl) return;
-        // Save C/P in the current bank and resume the bank selected by the MUX.
+        if (!interruptsEnabled) return;
+        bool disk = hawkInterruptPending && hawkInterruptEnabled && dmaEnabled && dmaMode == 0 && ipl < 2;
+        bool mux = muxInterruptPending && muxInterruptEnabled && muxInterruptLevel > ipl;
+        if (!disk && !mux) return;
+
+        // READ.MSR presents the caller's IPL and page/DMA status to the interrupt microcode.
+        int validPageBit = (pageTable[(mmuMap << 5) | (PC >> 11)] & 0x80) == 0 ? 1 : 0;
+        int machineStatus = (ipl << 4) | 4 | validPageBit | (disk ? 8 : 0);
         SaveInterruptContext();
-        int previousLevel = ipl;
-        ipl = (byte)muxInterruptLevel;
+        ipl = (byte)(mux ? muxInterruptLevel : 2);
         ushort context = RegPair(GX);
-        SetRegPair(GX, (ushort)((previousLevel << 12) | ((SenseSwitches ^ 15) << 8) | (context & 0xFF)));
+        SetRegPair(GX, (ushort)((machineStatus << 8) | (context & 0xFF)));
         RestoreInterruptContext();
         interruptDepth++;
         Halted = false;
@@ -2938,8 +2945,10 @@ public sealed class Cpu6
             case 1: SetRegPair(rp, dmaAddr); break;
             case 2: dmaCount = RegPair(rp); break;
             case 3: SetRegPair(rp, dmaCount); break;
-            case 4: dmaMode = (byte)hi; break;
-            case 6: break;
+            case 4: dmaMode = (byte)(hi & 3); break;
+            case 5: dmaMode = (byte)(RegPair(rp) & 3); break;
+            case 6: dmaEnabled = true; break;
+            case 7: dmaEnabled = false; break;
             case 8: dmaMap = (byte)(RegPair(rp) & 7); break;
             default: Unknown(); break;
         }
@@ -2970,6 +2979,16 @@ public sealed class Cpu6
             case 4: hawkStatus = v; break;
             case 5: hawkDriveStatus = v; break;
             case 8: hawkCommand = v; ExecuteHawkCommand(v); break;
+            case 11:
+                hawkUnit = (byte)(v & 15);
+                hawkWriteMask = hawkCommand = hawkStatus = 0;
+                hawkDriveStatus = 0x3F;
+                hawkInterruptEnabled = hawkInterruptPending = false;
+                break;
+            case 12: hawkInterruptPending = true; break;
+            case 13: hawkInterruptEnabled = false; break;
+            case 14: hawkInterruptEnabled = true; break;
+            case 15: hawkInterruptPending = false; break;
         }
     }
     void ExecuteHawkCommand(byte cmd)
@@ -2992,6 +3011,7 @@ public sealed class Cpu6
             }
             hawkStatus = 0;
             hawkDriveStatus = 0x3F;
+            if (cmd <= 4) hawkInterruptPending = true;
         }
         catch
         {
@@ -3023,14 +3043,13 @@ public sealed class Cpu6
             string first16 = read && imageOffset >= 0 && imageOffset < image.Length ? BitConverter.ToString(image, imageOffset, Math.Min(16, Math.Min(HawkSectorSize, image.Length - imageOffset))).Replace("-", " ") : "";
             Console.Error.WriteLine($"Hawk {(read ? "READ" : "WRITE")} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
         }
-        int remaining = count, done = 0;
+        int remaining = count;
         while (remaining > 0)
         {
             int n = Math.Min(HawkSectorSize, remaining);
             int off = HawkImageOffsetForLogicalSector(logicalSector++);
             if (off < 0 || off + n > image.Length) throw new InvalidOperationException($"Hawk address out of range: unit={unit} addr=${hawkSectorAddress:X4} offset={off} count={n}");
-            CopyDma(image, off, done, n, read);
-            done += n;
+            CopyDma(image, off, n, read);
             remaining -= n;
         }
         if (!read) SaveHawk(unit);
@@ -3105,18 +3124,19 @@ public sealed class Cpu6
         finally { ffcStatus = 1; }
     }
 
-    void CopyDma(byte[] device, int deviceOffset, int dmaOffset, int length, bool fromDevice)
+    void CopyDma(byte[] device, int deviceOffset, int length, bool fromDevice)
     {
         while (length > 0)
         {
-            ushort logical = (ushort)(dmaAddr + dmaOffset);
+            ushort logical = dmaAddr;
             int physical = Phys(logical, dmaMap);
             int count = Math.Min(length, 0x800 - (logical & 0x7FF));
             if (physical < 0x100 || physical + count > Math.Min(RamBytes, 0x3F000))
                 throw new InvalidOperationException($"DMA map {dmaMap} addresses unavailable RAM at ${physical:X5}");
             if (fromDevice) Buffer.BlockCopy(device, deviceOffset, mem, physical, count);
             else Buffer.BlockCopy(mem, physical, device, deviceOffset, count);
-            dmaOffset += count;
+            dmaAddr = (ushort)(dmaAddr + count);
+            dmaCount = (ushort)(dmaCount + count);
             deviceOffset += count;
             length -= count;
         }
@@ -3135,7 +3155,7 @@ public sealed class Cpu6
         if (count <= 0) count = 1;
         if (dmaAddr + count > 65536) throw new InvalidOperationException("FFC command DMA crosses memory end");
         ffcCommandBuffer = new byte[count];
-        CopyDma(ffcCommandBuffer, 0, 0, count, fromDevice: false);
+        CopyDma(ffcCommandBuffer, 0, count, fromDevice: false);
         if (FloppyTrace) Console.Error.WriteLine($"FFC CMDBUF dma=${dmaAddr:X4} count={count} bytes={BitConverter.ToString(ffcCommandBuffer).Replace("-", " ")}");
     }
 
@@ -3188,7 +3208,7 @@ public sealed class Cpu6
                 : $"track={track:D2} head={head} sector={sector:D2} disk6=${(track * FloppySectorsPerTrack + sector):X4}";
             Console.Error.WriteLine($"FFC {(read ? "READ" : "WRITE")} unit={unit} {addr} bytes={bytes} dma=${dmaAddr:X4} raw_offset={imageOffset} first16={first16}");
         }
-        CopyDma(floppyImage, imageOffset, 0, bytes, read);
+        CopyDma(floppyImage, imageOffset, bytes, read);
         if (!read) SaveFloppy();
         floppyUnit = (byte)unit; floppyTrack = (byte)track; floppySector = (byte)sector; floppyHead = (byte)head; floppyStatus = 1;
         ffcResult = 0;
@@ -3203,7 +3223,7 @@ public sealed class Cpu6
         if (imageOffset + FloppySectorSize > floppyImage.Length) throw new InvalidOperationException("floppy image is too small for requested sector");
         int count = dmaCount == 0 ? FloppySectorSize : Math.Min(dmaCount, (ushort)FloppySectorSize);
         if (dmaAddr + count > 65536) throw new InvalidOperationException("floppy DMA transfer crosses memory end");
-        CopyDma(floppyImage, imageOffset, 0, count, read);
+        CopyDma(floppyImage, imageOffset, count, read);
         if (!read) SaveFloppy();
     }
     void EnsureFloppy()

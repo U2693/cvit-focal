@@ -252,6 +252,21 @@ class EmuTests(unittest.TestCase):
         self.assertIn("9000: 22 33 44", out)
         self.assertIn("47FF: 00 00", out)
 
+    def test_hawk_dma_completion_interrupt_and_registers(self):
+        def prog(a):
+            a.lda_label("irq").raw(0xD7, 0x2E)
+            a.lda_i(0x3000).dma_sad_a().lda_i(0xFFFB).dma_sct_a()
+            a.dma_sdv_0().dma_eab().ldab_i(0).stab_d(0xF14E).stab_d(0xF148)
+            a.raw(0x04, 0x2F, 0x03, 0x2F, 0x21).hlt()
+            a.label("irq").ldab_i(1).stab_d(0x4000).stab_d(0xF14F).raw(0x0A)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "hawk.img"
+            image.write_bytes(bytes.fromhex("11 22 33 44") + bytes(508))
+            regs, out = self.run_prog(prog, ("--hawk", str(image), "--dump", "4000", "1"))
+        self.assertEqual((regs["AX"], regs["BX"]), (0xFFFF, 0x3004))
+        self.assertIn("4000: 01", out)
+        self.assertIn("IPL=0", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)
