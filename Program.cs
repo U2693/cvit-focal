@@ -2888,8 +2888,22 @@ public sealed class Cpu6
         ushort result;
         switch (op & 7)
         {
-            case 0: { int r = dst + src; result = (ushort)r; SetRegPair(d, result); Flag16(r, true, r > 0xFFFF ? 1 : 0); break; }
-            case 1: { int r = src - dst; result = (ushort)r; SetRegPair(d, result); Flag16(r, true, r >= 0 ? 1 : 0); break; } // dst = src - dst; L set when no borrow
+            case 0:
+            {
+                int r = dst + src;
+                SetRegPair(d, (ushort)r);
+                Flag16(r, true, r & 0x10000);
+                SetArithmeticFault(~(src ^ dst) & (src ^ r), 0x8000);
+                break;
+            }
+            case 1:
+            {
+                int r = src - dst;
+                SetRegPair(d, (ushort)r);
+                Flag16(r, true, r >= 0 ? 1 : 0);
+                SetArithmeticFault((src ^ dst) & (src ^ r), 0x8000);
+                break;
+            }
             case 2: result = (ushort)(dst & src); SetRegPair(d, result); Flag16(result, false, 0); break;
             case 3: result = (ushort)(dst | src); SetRegPair(d, result); Flag16(result, false, 0); break;
             case 4: result = (ushort)(dst ^ src); SetRegPair(d, result); Flag16(result, false, 0); break;
@@ -3683,7 +3697,26 @@ public sealed class Cpu6
     void AdjustByteRegister(int register, int delta) => Reg(register, Adjust(Reg(register), 8, delta));
     void AdjustWordRegister(int register, int delta) =>
         SetRegPair(register, (ushort)Adjust(RegPair(register), 16, delta));
-    void Add8(int d, int s) { int v = Reg(d) + Reg(s); Reg(d, v); Flag8(v, true, v & 0x100); } void Sub8(int d, int s) { int v = Reg(s) - Reg(d); Reg(d, v); Flag8(v, true, v >= 0 ? 1 : 0); } // dst = src - dst; L set when no borrow
+    void SetArithmeticFault(int overflowBits, int signBit) =>
+        flags = (byte)((flags & ~I) | ((overflowBits & signBit) != 0 ? I : 0));
+
+    void Add8(int d, int s)
+    {
+        int source = Reg(s), dest = Reg(d);
+        int result = source + dest;
+        Reg(d, result);
+        Flag8(result, true, result & 0x100);
+        SetArithmeticFault(~(source ^ dest) & (source ^ result), 0x80);
+    }
+
+    void Sub8(int d, int s)
+    {
+        int source = Reg(s), dest = Reg(d);
+        int result = source - dest;
+        Reg(d, result);
+        Flag8(result, true, result >= 0 ? 1 : 0);
+        SetArithmeticFault((source ^ dest) & (source ^ result), 0x80);
+    }
     void And8(int d, int s) { int v = Reg(d) & Reg(s); Reg(d, v); Flag8(v, true, 0); } void Or8(int d, int s) { int v = Reg(d) | Reg(s); Reg(d, v); Flag8(v, true, 0); } void Xor8(int d, int s) { int v = Reg(d) ^ Reg(s); Reg(d, v); Flag8(v, true, 0); }
     int ShiftLeft(int value, int width, int count)
     {

@@ -142,6 +142,18 @@ class EmuTests(unittest.TestCase):
         r, out = self.run_prog(build, extra)
         return r, re.search(r"FLAGS=(\S+)", out).group(1)
 
+    def test_add_and_sub_replace_fault_with_signed_overflow(self):
+        def prog(a):
+            a.lda_i(0x7FFF).ldb_i(1).raw(0x58)
+            a.raw(0x6F).u16(0x3000)
+            a.lda_i(0x80).ldb_i(1).raw(0x49)
+            a.raw(0x6F).u16(0x3001)
+            a.lda_i(2).ldb_i(1).raw(0x58)
+        regs, out = self.run_prog(prog, ("--sense", "F", "--dump", "3000", "2"))
+        self.assertEqual(regs["BX"], 3)
+        self.assertIn("3000: 60 30", out)
+        self.assertIn("FLAGS=----", out)
+
     def test_store_word_updates_sign_and_zero(self):
         def prog(a):
             # STB relative to PC, followed by the same BZ as the CENTOS kernel.
