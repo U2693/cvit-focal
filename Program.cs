@@ -31,15 +31,18 @@ public static class BiscvitProgram
             bool printRegs = false;
             var dumps = new List<(ushort, ushort)>();
             int maxSteps = 0;
+            string bootRomPath = null;
+            bool bootSet = false;
+            bool loadSet = false;
             for (int i = 0; i < args.Length; i++)
             {
                 string a = args[i];
                 if (a == "--help" || a == "-h") { Usage(); return 0; }
                 if (a == "--oracle-server") return RunOracleServer();
-                if (a == "--load" && i + 2 < args.Length) cpu.Load(File.ReadAllBytes(args[++i]), Hex16(args[++i]));
-                else if (a == "--pc" && i + 1 < args.Length) cpu.PC = Hex16(args[++i]);
+                if (a == "--load" && i + 2 < args.Length) { cpu.Load(File.ReadAllBytes(args[++i]), Hex16(args[++i])); loadSet = true; }
+                else if (a == "--pc" && i + 1 < args.Length) { cpu.PC = Hex16(args[++i]); bootSet = true; }
                 else if (a == "--sp" && i + 1 < args.Length) cpu.SetRegPair(Cpu6.SP, Hex16(args[++i]));
-                else if (a == "--boot-rom" && i + 1 < args.Length) { cpu.Load(File.ReadAllBytes(args[++i]), 0xFC00); cpu.PC = 0xFC00; }
+                else if (a == "--boot-rom" && i + 1 < args.Length) { bootRomPath = args[++i]; if (File.Exists(bootRomPath)) { cpu.Load(File.ReadAllBytes(bootRomPath), 0xFC00); cpu.PC = 0xFC00; bootSet = true; } }
                 else if (a == "--type" && i + 1 < args.Length) QueueText(cpu, args[++i]);
                 else if (a == "--trace") cpu.Trace = true;
                 else if (a == "--floppy-trace") cpu.FloppyTrace = true;
@@ -58,7 +61,7 @@ public static class BiscvitProgram
                 else if (a == "--floppy-sectors-per-track" && i + 1 < args.Length) cpu.FloppySectorsPerTrack = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (a == "--floppy-heads" && i + 1 < args.Length) cpu.FloppyHeads = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (a == "--floppy-tracks" && i + 1 < args.Length) cpu.FloppyTracks = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
-                else if (a == "--boot-floppy") cpu.BootFloppy();
+                else if (a == "--boot-floppy") { cpu.BootFloppy(); bootSet = true; }
                 else if (a == "--run") headless = true;
                 else if (a == "--halt") halt = true;
                 else if (a == "--regs") printRegs = true;
@@ -73,6 +76,15 @@ public static class BiscvitProgram
                 else if (a == "--dump") { dumps.Add((Hex16(args[++i]), Hex16(args[++i]))); }
                 else if (a == "--max" && i + 1 < args.Length) maxSteps = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else throw new ArgumentException("bad argument: " + a);
+            }
+            if (bootRomPath != null && !bootSet && !loadSet)
+            {
+                // Boot ROM file is missing: load and run the attached image
+                // directly instead of dying on the missing file.
+                if (cpu.IsHawkMounted(0)) { Console.WriteLine("biscvit: boot ROM not found: " + bootRomPath + " -- booting the Hawk image directly"); cpu.BootHawk(0); }
+                else if (cpu.IsHawkMounted(1)) { Console.WriteLine("biscvit: boot ROM not found: " + bootRomPath + " -- booting the Hawk image directly"); cpu.BootHawk(1); }
+                else if (cpu.FloppyMounted) { Console.WriteLine("biscvit: boot ROM not found: " + bootRomPath + " -- booting the floppy image directly"); cpu.BootFloppy(); }
+                else throw new FileNotFoundException("boot ROM not found: " + bootRomPath, bootRomPath);
             }
             if (headless) { try { if (!halt) cpu.Run(maxSteps); } catch (Exception ex) when (printRegs || dumps.Count > 0) { Console.Error.WriteLine("biscvit: " + ex.Message); } if (printRegs) cpu.PrintRegs(); foreach (var (da, dl) in dumps) cpu.DumpMem(da, dl); }
             else new Tui(cpu, startRunning: !halt).Run();
@@ -1539,6 +1551,30 @@ public sealed class Cpu6
         PC = 0x0103;
         Halted = false;
         Console.WriteLine("booted floppy: loaded {0} bytes at 0100, PC=0103", n);
+    }
+    public bool IsHawkMounted(int unit) => unit >= 0 && unit < hawkImages.Length && hawkImages[unit] != null;
+    public void BootHawk(int unit)
+    {
+        if (!IsHawkMounted(unit)) throw new InvalidOperationException("no Hawk image on unit " + unit);
+        byte[] image = hawkImages[unit];
+        if (IsAllZero(image)) throw new InvalidOperationException("Hawk image is blank/all zero; nothing to boot");
+        // Do the one job the boot ROM does for a Hawk IPL: DMA 5600 bytes
+        // (14 sectors of 400) from sector 0 to 0100 and enter at 0103 with
+        // the register state the ROM hands over (SP=1000, AX=EA00, BX=0020).
+        int total = 5600;
+        for (int off = 0; off < total; off += HawkSectorSize)
+        {
+            int src = HawkImageOffsetForLogicalSector(off / HawkSectorSize);
+            int n = Math.Min(HawkSectorSize, Math.Min(total - off, image.Length - src));
+            if (n <= 0) break;
+            LoadPhysicalRam(image, src, 0x0100 + off, n);
+        }
+        SetRegPair(AX, 0xEA00);
+        SetRegPair(BX, 0x0020);
+        SetRegPair(SP, 0x1000);
+        PC = 0x0103;
+        Halted = false;
+        Console.WriteLine("booted Hawk H" + unit + " directly: IPL loaded at 0100, PC=0103");
     }
 
     byte Read8(ushort la, bool cpuRead = true)
