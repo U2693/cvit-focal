@@ -15,6 +15,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Numerics;
 using System.Text;
 using System.Text.Json;
 
@@ -2925,6 +2926,12 @@ public sealed class Cpu6
                 subtract: selector != 0, store: selector != 2);
             return;
         }
+        if (selector >= 5 && selector <= 7) // M, D, DRM
+        {
+            SetRegPair(HX, PC);
+            MultiplyOrDivideBigNumber(selector, op1, sourceLength, op2, destLength);
+            return;
+        }
         if (selector == 8) // CTB/IBASECONV: base string to big number.
         {
             int b = sourceLength + 1;
@@ -2951,6 +2958,70 @@ public sealed class Cpu6
             return;
         }
         throw new InvalidOperationException($"unsupported bignum selector {selector:X} modes={m},{n} at ${(ushort)(PC - 1):X4}");
+    }
+
+    BigInteger ReadSignedBigNumber(ushort address, int length)
+    {
+        BigInteger value = unchecked((sbyte)Read8(address));
+        for (int i = 1; i < length; i++)
+            value = (value << 8) | Read8((ushort)(address + i));
+        return value;
+    }
+
+    void WriteBigNumber(ushort address, int length, BigInteger value, bool lowByteFirst)
+    {
+        if (lowByteFirst)
+        {
+            for (int i = length - 1; i >= 0; i--)
+            {
+                Write8((ushort)(address + i), (int)(value & 0xFF));
+                value >>= 8;
+            }
+        }
+        else
+        {
+            for (int i = 0; i < length; i++)
+                Write8((ushort)(address + i), (int)((value >> (8 * (length - i - 1))) & 0xFF));
+        }
+    }
+
+    void MultiplyOrDivideBigNumber(int selector, ushort source, int sourceLength, ushort dest, int destLength)
+    {
+        bool multiply = selector == 5;
+        BigInteger operand = ReadSignedBigNumber(source, sourceLength);
+        if (!multiply && operand.IsZero)
+        {
+            flags = I | N;
+            return;
+        }
+        BigInteger original = ReadSignedBigNumber(dest, destLength);
+        bool negative = (original.Sign < 0) != (operand.Sign < 0);
+        BigInteger magnitude = BigInteger.Abs(original);
+        if (original.Sign < 0)
+            WriteBigNumber(dest, destLength, magnitude, lowByteFirst: false);
+
+        BigInteger remainder = 0;
+        BigInteger result = multiply
+            ? magnitude * BigInteger.Abs(operand)
+            : BigInteger.DivRem(magnitude, BigInteger.Abs(operand), out remainder);
+        if (!multiply)
+        {
+            WriteBigNumber(dest, destLength, result, lowByteFirst: false);
+            if (selector == 7)
+            {
+                WriteBigNumber(RegPair(AX), sourceLength, original.Sign < 0 ? -remainder : remainder, lowByteFirst: false);
+                // The ROM normalizes the quotient in place after writing the remainder.
+                result = ReadSignedBigNumber(dest, destLength);
+            }
+        }
+        if (negative) result = -result;
+        WriteBigNumber(dest, destLength, result, lowByteFirst: true);
+
+        BigInteger sign = BigInteger.One << (destLength * 8 - 1);
+        BigInteger stored = result & ((sign << 1) - 1);
+        bool overflow = multiply && (result < -sign || result >= sign || (result.IsZero && negative));
+        flags = (byte)((stored >= sign ? N : 0) | (stored.IsZero && !(negative && multiply) ? Z : 0)
+            | (overflow ? I : 0) | (selector == 7 && remainder.IsZero ? C : 0));
     }
 
     void FormatBigNumber(ushort field, ushort source, int sourceLength, int radix)

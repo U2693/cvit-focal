@@ -419,6 +419,33 @@ class EmuTests(unittest.TestCase):
         self.assertIn(f"{field:04X}: B1 B4 B5 B5", out)  # 2^128 - 1 ends in 1455
         self.assertIn("FLAGS=-I--", out)
 
+    def test_bignum_division_stores_signed_remainder_at_ax(self):
+        def prog(a):
+            a.lda_i(0xFFED).sta_d(0x3000).lda_i(0x4000)
+            a.raw(0x46, 0x01, 0x7C, 3).u16(0x3000)
+        regs, out = self.run_prog(prog, ("--dump", "3000", "2", "--dump", "4000", "3"))
+        self.assertEqual(regs["AX"], 0x4000)
+        self.assertIn("3000: FF FA", out)
+        self.assertIn("4000: FF 00 00", out)
+        self.assertIn("FLAGS=--N-", out)
+
+    def test_bignum_divide_by_zero_preserves_operands(self):
+        def prog(a):
+            a.lda_i(0x1234).sta_d(0x3000).sta_d(0x4000).lda_i(0x4000)
+            a.raw(0x46, 0x01, 0x7C, 0).u16(0x3000)
+        _, out = self.run_prog(prog, ("--dump", "3000", "2", "--dump", "4000", "2"))
+        self.assertIn("3000: 12 34", out)
+        self.assertIn("4000: 12 34", out)
+        self.assertIn("FLAGS=-IN-", out)
+
+    def test_bignum_multiply_stores_result_and_sets_overflow(self):
+        def prog(a):
+            a.ldab_i(100).stab_d(0x3000)
+            a.raw(0x46, 0, 0x5C, 2).u16(0x3000)
+        _, out = self.run_prog(prog, ("--dump", "3000", "1"))
+        self.assertIn("3000: C8", out)
+        self.assertIn("FLAGS=-IN-", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)
