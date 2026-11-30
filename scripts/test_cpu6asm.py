@@ -381,6 +381,34 @@ class EmuTests(unittest.TestCase):
         _, out = self.run_prog(prog, ("--dump", "5000", "3"))
         self.assertIn("5000: 16 01 44", out)
 
+    def test_format_bignum_uses_centurion_template_and_pad(self):
+        def prog(a):
+            a.lda_i(6).ldb_i(0x9900).raw(0x06, 0x02)
+            a.raw(0x46, 0x81, 0x90).u16("field").u16("value")
+            a.label("done").hlt()
+            a.label("field").raw(0xC0, 0xC0, 0xC0, 0xC0, 0xA3, 0xC0, 0)
+            a.label("value").dw(1)
+        asm = Asm(0x100)
+        prog(asm)
+        field = asm.labels["field"]
+        regs, out = self.run_prog(prog, ("--dump", f"{field:04X}", "9"))
+        self.assertEqual((regs["AX"], regs["BX"], regs["HX"]), (field + 4, 0x9900, asm.labels["done"]))
+        self.assertIn(f"{field:04X}: 00 00 00 00 00 B1 00 00 01", out)
+        self.assertIn("FLAGS=----", out)
+
+    def test_format_bignum_treats_the_full_source_as_unsigned(self):
+        def prog(a):
+            a.lda_i(4).raw(0x46, 0x8F, 0x90).u16("field").u16("value").hlt()
+            a.label("field").raw(0xC0, 0xC0, 0xC0, 0xC0)
+            a.label("value").db(bytes([0xFF] * 16))
+        asm = Asm(0x100)
+        prog(asm)
+        field = asm.labels["field"]
+        regs, out = self.run_prog(prog, ("--dump", f"{field:04X}", "4"))
+        self.assertEqual(regs["AX"], field - 1)
+        self.assertIn(f"{field:04X}: B1 B4 B5 B5", out)  # 2^128 - 1 ends in 1455
+        self.assertIn("FLAGS=-I--", out)
+
     def test_bignum_compare_literal_against_indexed_byte(self):
         def prog(a):
             a.lda_i(0x4000).xay().ldab_i(2).stab_d(0x4001)

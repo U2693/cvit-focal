@@ -2865,16 +2865,6 @@ public sealed class Cpu6
         }
     }
 
-    int ReadBigInt(ushort a, int bytes)
-    {
-        if (bytes <= 0) bytes = 2;
-        int v = 0;
-        for (int i = 0; i < bytes; i++) v = (v << 8) | Read8((ushort)(a + i));
-        int signBit = 1 << Math.Min(30, bytes * 8 - 1);
-        if (bytes < 4 && (v & signBit) != 0) v -= 1 << (bytes * 8);
-        return v;
-    }
-
     void BigNumberArithmetic(ushort source, int sourceLength, ushort dest, int destLength,
                              bool subtract, bool store)
     {
@@ -2947,21 +2937,62 @@ public sealed class Cpu6
         }
         if (selector == 9) // CFB/OBASECONV: big number to formatted base string.
         {
-            int len = firstLength;
-            int b = sourceLength + 1;
-            int value = ReadBigInt(op2, Math.Min(4, destLength));
-            string digits = Convert.ToString(Math.Abs(value), b).ToUpperInvariant();
-            if (value < 0) digits = "-" + digits;
-            byte pad = Reg(BL);
-            if (pad == 0 || pad == 0xFF) pad = 0xA0;
-            for (int i = 0; i < len; i++) Write8((ushort)(op1 + i), pad);
-            int start = Math.Max(0, len - digits.Length);
-            for (int i = 0; i < digits.Length && start + i < len; i++) Write8((ushort)(op1 + start + i), digits[i] | 0x80);
-            SetRegPair(AX, (ushort)(op1 + len));
-            Flag16(value, false, 0);
+            SetRegPair(HX, PC);
+            FormatBigNumber(op1, op2, destLength, sourceLength + 1);
             return;
         }
         throw new InvalidOperationException($"unsupported bignum selector {selector:X} modes={m},{n} at ${(ushort)(PC - 1):X4}");
+    }
+
+    void FormatBigNumber(ushort field, ushort source, int sourceLength, int radix)
+    {
+        UInt128 value = 0;
+        for (int i = 0; i < sourceLength; i++)
+            value = (value << 8) | Read8((ushort)(source + i));
+
+        int size = Reg(AL);
+        if (size == 0) size = 256;
+        int remaining = size;
+        ushort cursor = (ushort)(field + size - 1);
+        bool padding = false;
+        bool repeatedMarker = false;
+        while (remaining > 0)
+        {
+            if (value == 0 && (padding || size == 1)) break;
+            int marker = Read8(cursor) & 0x7F;
+            if (marker == '#')
+            {
+                if (padding)
+                {
+                    // A second # consumes digits and count at the same address.
+                    if (remaining == 1) break;
+                    repeatedMarker = true;
+                    value /= (uint)radix;
+                    remaining--;
+                    continue;
+                }
+                padding = true;
+                if (value == 0) break;
+            }
+            if (marker == '@' || marker == '#')
+            {
+                int digit = (int)(value % (uint)radix);
+                value /= (uint)radix;
+                Write8(cursor, 0x80 | (digit < 10 ? '0' + digit : 'A' + digit - 10));
+            }
+            cursor--;
+            remaining--;
+        }
+
+        SetRegPair(AX, cursor);
+        flags = (byte)(value != 0 ? I : 0);
+        Flag16(cursor, false, 0);
+        // If repeated markers leave just the current slot, the ROM skips padding.
+        if (padding && value == 0 && (!repeatedMarker || remaining > 1))
+        {
+            byte pad = Reg(BL);
+            while (remaining-- > 0) Write8(cursor--, pad);
+        }
     }
 
     // The 0x67 form takes the length from AL and, for MVV, the terminator from AH.
