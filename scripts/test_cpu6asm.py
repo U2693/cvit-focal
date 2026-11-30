@@ -141,6 +141,28 @@ class EmuTests(unittest.TestCase):
         r, out = self.run_prog(build, extra)
         return r, re.search(r"FLAGS=(\S+)", out).group(1)
 
+    def test_store_word_updates_sign_and_zero(self):
+        def prog(a):
+            # STB relative to PC, followed by the same BZ as the CENTOS kernel.
+            a.ldb_i(0xB2C3).lda_i(0).raw(0x06, 0xF3, 0x20)
+            a.bz("done").lda_i(1).label("done")
+        regs, _ = self.regs(prog)
+        self.assertEqual(regs["AX"], 1)
+        _, flags = self.regs(lambda a: a.ldb_i(0xB2C3).lda_i(0).raw(0x06, 0xF3, 0x20))
+        self.assertEqual(flags, "C-N-")
+
+    def test_arithmetic_right_shift_updates_link_and_preserves_fault(self):
+        regs, flags = self.regs(lambda a: a.ldb_i(0xF022).raw(0x02, 0x24, 0x31))
+        self.assertEqual((regs["BX"], flags), (0xF008, "CI--"))
+        regs, flags = self.regs(lambda a: a.ldb_i(0x8001).raw(0x06, 0x34, 0x21))
+        self.assertEqual((regs["BX"], flags), (0xE000, "--N-"))
+
+    def test_mux_terminal_status_addresses(self):
+        regs, _ = self.regs(lambda a: a.ldab_d(0xF200).ldbb_d(0xF202))
+        self.assertEqual((regs["AX"], regs["BX"]), (0x22, 0x22))
+        regs, _ = self.regs(lambda a: a.ldab_d(0xF208))
+        self.assertEqual(regs["AX"], 0)
+
     def test_mul_reg_reg_even_dst(self):          # MUL B,A: B*A -> A,B
         r, _ = self.regs(lambda a: a.lda_i(0x3003).ldb_i(6).mulu("B", "A"))
         self.assertEqual((r["AX"], r["BX"]), (0x0001, 0x2012))

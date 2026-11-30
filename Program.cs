@@ -398,7 +398,7 @@ public sealed class Tui
 
         Console.ForegroundColor = ConsoleColor.Cyan;
         Console.BackgroundColor = ConsoleColor.DarkBlue;
-        Put(x, y, BoxTitle(" MUX1 MMIO F208/F209 - F12 closes ", width));
+        Put(x, y, BoxTitle(" MUX1 MMIO F202/F203 - F12 closes ", width));
         string[] lines = mux1Term.ToString().Replace("\r", "").Split('\n');
         int body = height - 1;
         int start = Math.Max(0, lines.Length - body);
@@ -678,7 +678,7 @@ public sealed class Tui
         string[] lines = new string[]
         {
             $"Terminal F201  inq {cpu.TerminalInputCount}  out {term.Length} chars",
-            $"MUX1 F208/F209 inq {cpu.Mux1InputCount}  out {mux1Term.Length} chars  {(mux1Visible ? "focus" : "idle")}",
+            $"MUX1 F202/F203 inq {cpu.Mux1InputCount}  out {mux1Term.Length} chars  {(mux1Visible ? "focus" : "idle")}",
             $"Floppy F140    {(cpu.FloppyMounted ? "mounted" : "not mounted")}",
             $"  cmd {cpu.FloppyCommand:X2}  status {cpu.FloppyStatus:X2}  unit {cpu.FloppyUnit:X2}",
             $"  track {cpu.FloppyTrack:D2}  sector {cpu.FloppySector:D2}  head {cpu.FloppyHead:D1}  size {cpu.FloppySectorSize}",
@@ -1523,18 +1523,21 @@ public sealed class Cpu6
     }
     byte ReadDev(ushort a)     // I/O + ROM window: physical 0x3F000-0x3FFFF (address given as F000-FFFF)
     {
-        if (a == 0xF200) return (byte)(0x02 | (terminalInput.Count != 0 ? 0x01 : 0x00)); // MUX0 status: RX ready bit0, TX ready bit1
+        // Attached terminals assert CTS (bit 5). Idle UARTs keep TX ready.
+        if (a == 0xF200) return (byte)(0x22 | (terminalInput.Count != 0 ? 1 : 0));
         if (a == 0xF201)
         {
             if (terminalInput.Count != 0) return terminalInput.Dequeue();
             return 0;
         }
-        if (a == 0xF208) return (byte)(0x02 | (mux1Input.Count != 0 ? 0x01 : 0x00)); // MUX1 status
-        if (a == 0xF209)
+        if (a == 0xF202) return (byte)(0x22 | (mux1Input.Count != 0 ? 1 : 0));
+        if (a == 0xF203)
         {
             if (mux1Input.Count != 0) return mux1Input.Dequeue();
             return 0;
         }
+        if (a == 0xF204 || a == 0xF206) return 0x02; // Unattached UARTs.
+        if (a >= 0xF204 && a <= 0xF209) return 0;
         if (AnyHawkMounted && a >= 0xF140 && a <= 0xF148) return ReadHawkReg(a);
         if (a >= 0xF140 && a <= 0xF145) return ReadFloppyReg(a);
         if (a == 0xF800) return ffcResult;
@@ -1551,7 +1554,7 @@ public sealed class Cpu6
     }
     void WriteDev(ushort a, byte b)
     {
-        if (a == 0xF200 || a == 0xF208) return; // MUX control/config
+        if (a == 0xF200 || a == 0xF202 || a >= 0xF204 && a <= 0xF209) return;
         if (a == 0xF20A || a == 0xF20E) { muxInterruptEnabled = b != 0; mem[0x30000 | a] = b; return; } // MUX interrupt-ish enables used by WIPL
         if (a == 0xF201)
         {
@@ -1568,7 +1571,7 @@ public sealed class Cpu6
             }
             return;
         }
-        if (a == 0xF209)
+        if (a == 0xF203)
         {
             var h = Mux1Output;
             if (h != null) h((char)b);
@@ -1753,7 +1756,36 @@ public sealed class Cpu6
                 default: Unknown(); return;
             }
         }
-        int m = op & 15; bool b = (op & 0x40) != 0; ushort a; switch (op & 0x30) { case 0x00: a = Addr(1, m); Reg(b ? BL : AL, Read8(a)); Flag8(Reg(b ? BL : AL), false, 0); break; case 0x10: a = Addr(2, m); SetRegPair(b ? BX : AX, Read16(a)); Flag16(RegPair(b ? BX : AX), false, 0); break; case 0x20: a = Addr(1, m); Write8(a, Reg(b ? BL : AL)); break; case 0x30: a = Addr(2, m); Write16(a, RegPair(b ? BX : AX)); break; }
+        int mode = op & 15;
+        int byteRegister = (op & 0x40) != 0 ? BL : AL;
+        int wordRegister = byteRegister >> 1;
+        switch (op & 0x30)
+        {
+            case 0x00:
+                Reg(byteRegister, Read8(Addr(1, mode)));
+                Flag8(Reg(byteRegister), false, 0);
+                break;
+            case 0x10:
+                SetRegPair(wordRegister, Read16(Addr(2, mode)));
+                Flag16(RegPair(wordRegister), false, 0);
+                break;
+            case 0x20:
+            {
+                ushort address = Addr(1, mode);
+                byte value = Reg(byteRegister);
+                Write8(address, value);
+                Flag8(value, false, 0);
+                break;
+            }
+            case 0x30:
+            {
+                ushort address = Addr(2, mode);
+                ushort value = RegPair(wordRegister);
+                Write16(address, value);
+                Flag16(value, false, 0);
+                break;
+            }
+        }
     }
     ushort InterLevelAddr(int level, int reg) { return (ushort)((level << 4) | (reg & 14)); }
     ushort InterLevelPairAddr(int level, int pair) { return InterLevelAddr(level, pair << 1); }
@@ -1928,7 +1960,7 @@ public sealed class Cpu6
     void DebugOut(string s) { foreach (char ch in s) Write8(0xF201, ch); }
     void CedDisplayOut(string s)
     {
-        ushort port = cedDisplayTerminal == 1 ? (ushort)0xF209 : (ushort)0xF201;
+        ushort port = cedDisplayTerminal == 1 ? (ushort)0xF203 : (ushort)0xF201;
         foreach (char ch in s) Write8(port, ch);
     }
     ushort ReadDebugAddress(ushort defaultAddr)
@@ -2565,7 +2597,7 @@ public sealed class Cpu6
     void Misc8()
     {
         int r = AL, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x22) { Reg(enc >> 4, enc & 15); Flag8(enc & 15, false, 0); return; } else if (op == 0x20 || op == 0x21 || (op >= 0x24 && op <= 0x27)) { r = enc >> 4; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 4; }
-        switch (op) { case 0x20: while (count-- > 0) Inc8(r); break; case 0x21: while (count-- > 0) Dec8(r); break; case 0x22: Reg(r, 0); Flag8(0, false, 0); break; case 0x23: Reg(r, ~Reg(r)); Flag8(Reg(r), false, 0); break; case 0x24: while (count-- > 0) ShiftLeftNoFault8(r); break; case 0x25: while (count-- > 0) ShiftLeftFault8(r); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: Inc8(AL); break; case 0x29: Dec8(AL); break; case 0x2A: Reg(AL, 0); Flag8(0, false, 0); break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Shr8(AL); break; case 0x2D: Shl8(AL); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
+        switch (op) { case 0x20: while (count-- > 0) Inc8(r); break; case 0x21: while (count-- > 0) Dec8(r); break; case 0x22: Reg(r, 0); Flag8(0, false, 0); break; case 0x23: Reg(r, ~Reg(r)); Flag8(Reg(r), false, 0); break; case 0x24: Reg(r, ShiftRightArithmetic(Reg(r), 8, count)); break; case 0x25: while (count-- > 0) ShiftLeftFault8(r); break; case 0x26: while (count-- > 0) Rrc8(r); break; case 0x27: while (count-- > 0) Rlc8(r); break; case 0x28: Inc8(AL); break; case 0x29: Dec8(AL); break; case 0x2A: Reg(AL, 0); Flag8(0, false, 0); break; case 0x2B: Reg(AL, ~Reg(AL)); Flag8(Reg(AL), false, 0); break; case 0x2C: Shr8(AL); break; case 0x2D: Shl8(AL); break; case 0x2E: PageTable(); break; case 0x2F: Dma(); break; default: Unknown(); break; }
     }
     // INR/DCR/CLR/IVR/SRR/SLR/RRR/RLR (0x30-0x37) with an odd register nibble operate on a memory word:
     //   3x 1c aaaa      op [aaaa]            (nibble 1 = "A" slot = direct address)
@@ -2584,7 +2616,7 @@ public sealed class Cpu6
             case 0x31: while (n-- > 0) Dec16(AX); break;
             case 0x32: SetRegPair(AX, 0); Flag16(0, false, 0); break;
             case 0x33: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break;
-            case 0x34: while (n-- > 0) Shr16(AX); break;
+            case 0x34: SetRegPair(AX, (ushort)ShiftRightArithmetic(RegPair(AX), 16, n)); break;
             case 0x35: while (n-- > 0) Shl16(AX); break;
             case 0x36: while (n-- > 0) Rrc16(AX); break;
             case 0x37: while (n-- > 0) Rlc16(AX); break;
@@ -2595,7 +2627,7 @@ public sealed class Cpu6
     void Misc16()
     {
         int r = AX, count = 1; if ((op & 8) == 0) { byte enc = Fetch(); if ((enc & 0x10) != 0 && op <= 0x37) { MemRc(enc); return; } if ((enc & 15) != 0) { if (op == 0x22 && enc == 0x32) flags |= Z; else if (op == 0x32) { SetRegPair((enc >> 4) >> 1, (ushort)(enc & 15)); Flag16(enc & 15, false, 0); return; } else if (op == 0x33) r = (enc >> 4) >> 1; else if (op == 0x30 || op == 0x31 || (op >= 0x34 && op <= 0x37)) { r = (enc >> 4) >> 1; count = (enc & 15) + 1; } else { Unknown(); return; } } else r = enc >> 5; }
-        switch (op) { case 0x30: while (count-- > 0) Inc16(r); break; case 0x31: while (count-- > 0) Dec16(r); break; case 0x32: SetRegPair(r, 0); Flag16(0, false, 0); break; case 0x33: SetRegPair(r, (ushort)~RegPair(r)); Flag16(RegPair(r), false, 0); break; case 0x34: while (count-- > 0) ShiftLeftNoFault16(r); break; case 0x35: while (count-- > 0) ShiftLeftFault16(r); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: Inc16(AX); break; case 0x39: Dec16(AX); break; case 0x3A: SetRegPair(AX, 0); Flag16(0, false, 0); break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: Shr16(AX); break; case 0x3D: Shl16(AX); break; case 0x3E: Inc16(RT); break; case 0x3F: Dec16(RT); break; }
+        switch (op) { case 0x30: while (count-- > 0) Inc16(r); break; case 0x31: while (count-- > 0) Dec16(r); break; case 0x32: SetRegPair(r, 0); Flag16(0, false, 0); break; case 0x33: SetRegPair(r, (ushort)~RegPair(r)); Flag16(RegPair(r), false, 0); break; case 0x34: SetRegPair(r, (ushort)ShiftRightArithmetic(RegPair(r), 16, count)); break; case 0x35: while (count-- > 0) ShiftLeftFault16(r); break; case 0x36: while (count-- > 0) Rrc16(r); break; case 0x37: while (count-- > 0) Rlc16(r); break; case 0x38: Inc16(AX); break; case 0x39: Dec16(AX); break; case 0x3A: SetRegPair(AX, 0); Flag16(0, false, 0); break; case 0x3B: SetRegPair(AX, (ushort)~RegPair(AX)); Flag16(RegPair(AX), false, 0); break; case 0x3C: Shr16(AX); break; case 0x3D: Shl16(AX); break; case 0x3E: Inc16(RT); break; case 0x3F: Dec16(RT); break; }
     }
     void Alu8()
     {
@@ -3088,14 +3120,20 @@ public sealed class Cpu6
         value &= mask; flags = (byte)((flags & 0x0F) | (fault != 0 ? I : 0) | (link != 0 ? C : 0));
         if (value == 0) flags |= Z; if ((value & sign) != 0) flags |= N;
     }
-    void ShiftLeftNoFault8(int r) { int v = Reg(r), link = (v >> 7) & 1; v <<= 1; Reg(r, v); SetShiftFlags(v, 8, 0, link); }
+    int ShiftRightArithmetic(int value, int width, int count)
+    {
+        int signed = width == 8 ? (sbyte)value : (short)value;
+        int result = signed >> count;
+        flags = (byte)((flags & I) | (((signed >> (count - 1)) & 1) != 0 ? C : 0)
+            | (result < 0 ? N : 0) | (result == 0 ? Z : 0));
+        return result;
+    }
     void ShiftLeftFault8(int r) { int v = Reg(r), link = (v >> 7) & 1; int fault = ((((v & 0x80) != 0 ? 0xFF : 0) ^ v) & 0x40) != 0 ? 1 : 0; v <<= 1; Reg(r, v); SetShiftFlags(v, 8, fault, link); }
     void Shl8(int r) { ShiftLeftFault8(r); } void Shr8(int r) { int v = Reg(r); Reg(r, v >> 1); Flag8(v >> 1, true, v & 1); } void Rlc8(int r) { int v = Reg(r); int c = v & 0x80; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFF; Reg(r, v); Flag8(v, true, c); } void Rrc8(int r) { int v = Reg(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x80 : 0); Reg(r, v); Flag8(v, true, c); }
     void Inc16(int r) { int old = RegPair(r); SetRegPair(r, (ushort)(old + 1)); Arith16(old, 1, false); }
     void Dec16(int r) { int old = RegPair(r); SetRegPair(r, (ushort)(old - 1)); Arith16(old, 1, true); }
     void Add16(int d, int s) { int v = RegPair(d) + RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, v & 0x10000); } void Sub16(int d, int s) { int v = RegPair(s) - RegPair(d); SetRegPair(d, (ushort)v); Flag16(v, true, v >= 0 ? 1 : 0); }
     void And16(int d, int s) { int v = RegPair(d) & RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Or16(int d, int s) { int v = RegPair(d) | RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); } void Xor16(int d, int s) { int v = RegPair(d) ^ RegPair(s); SetRegPair(d, (ushort)v); Flag16(v, true, 0); }
-    void ShiftLeftNoFault16(int r) { int v = RegPair(r), link = (v >> 15) & 1; v <<= 1; SetRegPair(r, (ushort)v); SetShiftFlags(v, 16, 0, link); }
     void ShiftLeftFault16(int r) { int v = RegPair(r), link = (v >> 15) & 1; int fault = ((((v & 0x8000) != 0 ? 0xFFFF : 0) ^ v) & 0x4000) != 0 ? 1 : 0; v <<= 1; SetRegPair(r, (ushort)v); SetShiftFlags(v, 16, fault, link); }
     void Shl16(int r) { ShiftLeftFault16(r); } void Shr16(int r) { int v = RegPair(r); SetRegPair(r, (ushort)(v >> 1)); Flag16(v >> 1, true, v & 1); } void Rlc16(int r) { int v = RegPair(r); int c = v & 0x8000; v = ((v << 1) | ((flags & C) != 0 ? 1 : 0)) & 0xFFFF; SetRegPair(r, (ushort)v); Flag16(v, true, c); } void Rrc16(int r) { int v = RegPair(r); int c = v & 1; v = (v >> 1) | ((flags & C) != 0 ? 0x8000 : 0); SetRegPair(r, (ushort)v); Flag16(v, true, c); }
 
