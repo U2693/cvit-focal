@@ -158,6 +158,16 @@ class EmuTests(unittest.TestCase):
         regs, flags = self.regs(lambda a: a.ldb_i(0x8001).raw(0x06, 0x34, 0x21))
         self.assertEqual((regs["BX"], flags), (0xE000, "--N-"))
 
+    def test_increment_and_decrement_preserve_link(self):
+        regs, flags = self.regs(lambda a: a.lda_i(2).raw(0x07, 0x21, 0x10))
+        self.assertEqual((regs["AX"], flags), (1, "----"))
+        regs, flags = self.regs(lambda a: a.lda_i(0).raw(0x06, 0x21, 0x10))
+        self.assertEqual((regs["AX"], flags), (0xFF, "C-N-"))
+
+    def test_increment_immediate_detects_overflow_for_the_whole_adjustment(self):
+        regs, flags = self.regs(lambda a: a.lda_i(0x7FF0).raw(0x07, 0x30, 0x0F))
+        self.assertEqual((regs["AX"], flags), (0x8000, "-IN-"))
+
     def test_mux_terminal_status_addresses(self):
         regs, _ = self.regs(lambda a: a.ldab_d(0xF200).ldbb_d(0xF202))
         self.assertEqual((regs["AX"], regs["BX"]), (0x22, 0x22))
