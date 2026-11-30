@@ -360,6 +360,25 @@ class EmuTests(unittest.TestCase):
         self.assertIn("9000: 22 33 44", out)
         self.assertIn("47FF: 00 00", out)
 
+    def test_hawk_verify_consumes_dma_and_leaves_both_copies_unchanged(self):
+        def prog(a):
+            a.lda_i(0x1122).sta_d(0x3000)
+            a.lda_i(0x3000).dma_sad_a().lda_i(0xFFFD).dma_sct_a()
+            a.dma_sdv_0().dma_eab().ldab_i(4).stab_d(0xF148)
+            a.ldab_d(0xF144).stab_d(0x4000)
+            a.raw(0x2F, 0x03, 0x2F, 0x21)
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "hawk.img"
+            for data, status in ((b"\x11\x22", "00"), (b"\x11\x33", "40")):
+                original = data + bytes(510)
+                image.write_bytes(original)
+                regs, out = self.run_prog(prog, ("--hawk", str(image), "--dump", "4000", "1",
+                                                 "--dump", "3000", "2"))
+                self.assertEqual((regs["AX"], regs["BX"]), (0xFFFF, 0x3002))
+                self.assertIn(f"4000: {status}", out)
+                self.assertIn("3000: 11 22", out)
+                self.assertEqual(image.read_bytes(), original)
+
     def test_hawk_dma_completion_interrupt_and_registers(self):
         def prog(a):
             a.lda_label("irq").raw(0xD7, 0x2E)

@@ -3360,16 +3360,15 @@ public sealed class Cpu6
         {
             switch (cmd)
             {
-                case 0: HawkTransfer(read: true); break;
-                case 1: HawkTransfer(read: false); break;
+                case 0: HawkTransfer(HawkOperation.Read); break;
+                case 1: HawkTransfer(HawkOperation.Write); break;
                 case 2: break; // seek: address register already names the target sector
                 case 3: hawkSectorAddress = 0; break; // return to zero
-                case 4: break; // verify read
+                case 4: HawkTransfer(HawkOperation.Verify); break;
                 case 5:
                 case 6: break; // format steps: acknowledge only
                 default: throw new InvalidOperationException("bad Hawk command");
             }
-            hawkStatus = 0;
             hawkDriveStatus = 0x3F;
             if (cmd <= 4) hawkInterruptPending = true;
         }
@@ -3388,8 +3387,11 @@ public sealed class Cpu6
         return ((cylinder * HawkHeads) + head) * HawkSectorsPerTrack + sector;
     }
     int HawkImageOffsetForLogicalSector(int logicalSector) => HawkImageOffset + logicalSector * HawkSectorStride;
-    void HawkTransfer(bool read)
+    enum HawkOperation { Read, Write, Verify }
+
+    void HawkTransfer(HawkOperation operation)
     {
+        bool read = operation == HawkOperation.Read;
         int unit = ActiveHawkUnit;
         byte[] image = ActiveHawkImage();
         int logicalSector = HawkLogicalSectorForAddress();
@@ -3401,18 +3403,24 @@ public sealed class Cpu6
         {
             int cylinder = (hawkSectorAddress >> 5) & 0x7FF, head = (hawkSectorAddress >> 4) & 1, sector = hawkSectorAddress & 0x0F;
             string first16 = read && imageOffset >= 0 && imageOffset < image.Length ? BitConverter.ToString(image, imageOffset, Math.Min(16, Math.Min(HawkSectorSize, image.Length - imageOffset))).Replace("-", " ") : "";
-            Console.Error.WriteLine($"Hawk {(read ? "READ" : "WRITE")} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
+            Console.Error.WriteLine($"Hawk {operation.ToString().ToUpperInvariant()} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
         }
+        byte[] verify = operation == HawkOperation.Verify ? new byte[Math.Min(count, HawkSectorSize)] : null;
         int remaining = count;
         while (remaining > 0)
         {
             int n = Math.Min(HawkSectorSize, remaining);
             int off = HawkImageOffsetForLogicalSector(logicalSector++);
             if (off < 0 || off + n > image.Length) throw new InvalidOperationException($"Hawk address out of range: unit={unit} addr=${hawkSectorAddress:X4} offset={off} count={n}");
-            CopyDma(image, off, n, read);
+            if (verify != null)
+            {
+                CopyDma(verify, 0, n, fromDevice: false);
+                if (!image.AsSpan(off, n).SequenceEqual(verify.AsSpan(0, n))) hawkStatus |= 0x40;
+            }
+            else CopyDma(image, off, n, read);
             remaining -= n;
         }
-        if (!read) SaveHawk(unit);
+        if (operation == HawkOperation.Write) SaveHawk(unit);
     }
 
     byte ReadFloppyReg(ushort a)
