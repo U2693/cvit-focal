@@ -73,6 +73,10 @@ The CATALOG member in the image is the worked example: a user program whose only
 
 ## CPU6 MMU monitor
 
+[One byte, three addresses](docs/mmu-demo/README.md) is a runnable Showboat
+walkthrough of aliasing, SVG export and a stage-2 boot trace. Replay it from
+the repository root with `uvx showboat verify docs/mmu-demo/README.md`.
+
 Press **F7** to pause the CPU and inspect its page table. `quit` returns to
 the paused TUI; **F1** resumes. For scripts, `--monitor` reads commands from
 stdin until EOF. With `--run`, it opens after execution stops.
