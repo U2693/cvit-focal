@@ -26,7 +26,9 @@ public static class BiscvitProgram
         try
         {
             Cpu6 cpu = new Cpu6();
+            using var mmuTrace = cpu.MmuTrace;
             bool headless = false;
+            bool monitor = false;
             bool halt = false;
             bool printRegs = false;
             var dumps = new List<(ushort, ushort)>();
@@ -44,6 +46,7 @@ public static class BiscvitProgram
                 else if (a == "--sp" && i + 1 < args.Length) cpu.SetRegPair(Cpu6.SP, Hex16(args[++i]));
                 else if (a == "--boot-rom" && i + 1 < args.Length) { bootRomPath = args[++i]; if (File.Exists(bootRomPath)) { cpu.Load(File.ReadAllBytes(bootRomPath), 0xFC00); cpu.PC = 0xFC00; bootSet = true; } }
                 else if (a == "--type" && i + 1 < args.Length) QueueText(cpu, args[++i]);
+                else if (a == "--mmutrace" && i + 1 < args.Length) mmuTrace.Start(args[++i]);
                 else if (a == "--trace") cpu.Trace = true;
                 else if (a == "--floppy-trace") cpu.FloppyTrace = true;
                 else if (a == "--ffc-linear-experimental") cpu.FfcLinear = true;
@@ -62,6 +65,7 @@ public static class BiscvitProgram
                 else if (a == "--floppy-heads" && i + 1 < args.Length) cpu.FloppyHeads = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (a == "--floppy-tracks" && i + 1 < args.Length) cpu.FloppyTracks = Int32.Parse(args[++i], CultureInfo.InvariantCulture);
                 else if (a == "--boot-floppy") { cpu.BootFloppy(); bootSet = true; }
+                else if (a == "--monitor") monitor = true;
                 else if (a == "--run") headless = true;
                 else if (a == "--halt") halt = true;
                 else if (a == "--regs") printRegs = true;
@@ -87,7 +91,8 @@ public static class BiscvitProgram
                 else throw new FileNotFoundException("boot ROM not found: " + bootRomPath, bootRomPath);
             }
             if (headless) { try { if (!halt) cpu.Run(maxSteps); } catch (Exception ex) when (printRegs || dumps.Count > 0) { Console.Error.WriteLine("biscvit: " + ex.Message); } if (printRegs) cpu.PrintRegs(); foreach (var (da, dl) in dumps) cpu.DumpMem(da, dl); }
-            else new Tui(cpu, startRunning: !halt).Run();
+            if (monitor) return MmuMonitor.Run(cpu);
+            if (!headless) new Tui(cpu, startRunning: !halt).Run();
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine("biscvit: " + ex.Message); return 1; }
@@ -99,7 +104,9 @@ public static class BiscvitProgram
         Console.WriteLine("       front panel: --sense 0..F (hexadecimal switch mask)");
         Console.WriteLine("       floppy geometry: --floppy-sector-size n --floppy-sectors-per-track n --floppy-heads n --floppy-tracks n");
         Console.WriteLine("       Hawk geometry: --hawk-sector-size n --hawk-sector-stride n --hawk-sectors-per-track n --hawk-heads n --hawk-image-offset n");
-        Console.WriteLine("TUI keys: terminal focus is normally console; F12 toggles MUX1 focus/overlay; F1 run/pause, F2 step, F3 100 steps, F4 clear HALT, F5 reset CPU, F6 breakpoint, F10 quit");
+        Console.WriteLine("       --mmutrace file: append MMU events from the first instruction");
+        Console.WriteLine("       --monitor: read MMU commands from stdin (after execution if --run)");
+        Console.WriteLine("TUI keys: terminal focus is normally console; F12 toggles MUX1 focus/overlay; F1 run/pause, F2 step, F3 100 steps, F4 clear HALT, F5 reset CPU, F6 breakpoint, F7 MMU, F10 quit");
     }
     static void QueueText(Cpu6 cpu, string text)
     {
@@ -273,6 +280,21 @@ public sealed class Tui
                     cpu.Breakpoint = s.Length == 0 ? -1 : BiscvitProgram.Hex16(s);
                     status = cpu.Breakpoint < 0 ? "breakpoint cleared" : "breakpoint " + cpu.Breakpoint.ToString("X4");
                     return;
+                case ConsoleKey.F7:
+                    running = false;
+                    status = "paused";
+                    try
+                    {
+                        Console.Clear();
+                        Console.CursorVisible = true;
+                        MmuMonitor.Run(cpu);
+                    }
+                    finally
+                    {
+                        frame = Array.Empty<string>();
+                        Console.CursorVisible = false;
+                    }
+                    return;
                 default:
                     if (mux1Visible) SendMux1Key(k);
                     else SendTerminalKey(k);
@@ -391,7 +413,7 @@ public sealed class Tui
         EnsureFrame(w, h);
         Console.SetCursorPosition(0, 0);
         Console.ForegroundColor = ConsoleColor.White; Console.BackgroundColor = ConsoleColor.DarkBlue;
-        Put(0, 0, Pad($" biscvit console  PC {cpu.PC:X4}  {(cpu.Halted ? "HALT" : running ? "RUN" : "PAUSE")}  {status}", w));
+        Put(0, 0, Pad($" biscvit console  PC {cpu.PC:X4}  {(cpu.Halted ? "HALT" : running ? "RUN" : "PAUSE")}  {(cpu.MmuTrace.Enabled ? "[MMU trace] " : "")}{status}", w));
         Console.ResetColor();
 
         DrawTerminal(0, 2, w, Math.Max(1, h - 3));
@@ -443,6 +465,7 @@ public sealed class Tui
             "[F4 ClrHalt]",
             "[F5 Reset]",
             $"[F6 {brk}]",
+            "[F7 MMU]",
             $"[F12 MUX1 {(mux1Visible ? "On" : "Off")}]",
             "[F10 Quit]"
         };
@@ -1332,7 +1355,14 @@ public sealed class Cpu6
     public int WatchLo = -1, WatchHi = -1;   // --watch lo hi: log writes to this physical range
     ushort curPc;
     public byte MemStatus;                    // MSR: bit 7 is returned in the top bit of page-table reads (not driven yet)
-    int mmuMap;                               // active page-table map (0 = system); changed by JSYS/RSYS (not modelled yet)
+    int mmuMap;                               // active page-table map (0 = system)
+    internal int CurrentMap => mmuMap;
+    internal MmuTrace MmuTrace { get; } = new();
+    void SelectMap(int map, string cause, ushort pc)
+    {
+        MmuTrace.Switch(mmuMap, map, pc, cause);
+        mmuMap = map;
+    }
     int Phys(ushort address) => Phys(address, mmuMap);
     int Phys(ushort address, int map) =>
         ((pageTable[(map << 5) | (address >> 11)] & 0x7F) << 11) | (address & 0x7FF);
@@ -1577,8 +1607,9 @@ public sealed class Cpu6
         Console.WriteLine("booted Hawk H" + unit + " directly: IPL loaded at 0100, PC=0103");
     }
 
-    byte Read8(ushort la, bool cpuRead = true)
+    byte Read8(ushort la, bool cpuRead = true, bool fetch = false)
     {
+        if (cpuRead && MmuTrace.Enabled) MmuTrace.Touch(mmuMap, la, fetch ? "execute" : "read", curPc);
         int phys = Phys(la);
         if (phys >= 0x3F000) return ReadDev((ushort)phys);
         if (phys >= RamBytes) return 0xFF;
@@ -1656,6 +1687,11 @@ public sealed class Cpu6
     {
         byte b = (byte)v;
         int phys = Phys(la);
+        if (cpuWrite && MmuTrace.Enabled)
+        {
+            if (phys < RamBytes || phys >= 0x3F000) MmuTrace.Write(pageTable, mmuMap, la, 1, curPc);
+            else MmuTrace.Touch(mmuMap, la, "write", curPc);
+        }
         if (WatchLo >= 0 && phys >= WatchLo && phys <= WatchHi) Console.Error.WriteLine("WATCH {0:X5} <= {1:X2}  pc={2:X4} (logical {3:X4}) ipl={4:X}", phys, b, curPc, la, ipl);
         if (phys < 0x3F000)
         {
@@ -1715,7 +1751,7 @@ public sealed class Cpu6
     }
     ushort Read16(ushort a) { return (ushort)((Read8(a) << 8) | Read8((ushort)(a + 1))); }
     void Write16(ushort a, int v) { Write8(a, v >> 8); Write8((ushort)(a + 1), v); }
-    byte Fetch() { return Read8(PC++); }
+    byte Fetch() { return Read8(PC++, fetch: true); }
     ushort Fetch16() { int hi = Fetch(); return (ushort)((hi << 8) | Fetch()); }
 
     byte Reg(int r) { return mem[(ipl << 4) | (r & 15)]; }   // register file: physical 0x00-0xFF, not subject to the page tables
@@ -1796,7 +1832,7 @@ public sealed class Cpu6
         ipl = (byte)level;
         ushort context = RegPair(GX);
         SetRegPair(GX, (ushort)((machineStatus << 8) | (context & 0xFF)));
-        RestoreInterruptContext();
+        RestoreInterruptContext("interrupt", PC);
         interruptDepth++;
         Halted = false;
     }
@@ -1822,11 +1858,11 @@ public sealed class Cpu6
         SetRegPair(GX, (ushort)((RegPair(GX) & 0xFF00) | ContextLowByte()));
         SetRegPair(HX, PC);
     }
-    void RestoreInterruptContext()
+    void RestoreInterruptContext(string cause, ushort pc)
     {
         int context = RegPair(GX);
         LoadConditionByte(context);
-        mmuMap = context & 7;
+        SelectMap(context & 7, cause, pc);
         PC = RegPair(HX);
     }
 
@@ -1878,7 +1914,7 @@ public sealed class Cpu6
         int previousLevel = RegPair(GX) >> 12;
         SaveInterruptContext();
         ipl = (byte)previousLevel;
-        RestoreInterruptContext();
+        RestoreInterruptContext("ri", curPc);
         if (interruptDepth > 0) interruptDepth--;
     }
     ushort Indexed(int size)
@@ -2055,7 +2091,7 @@ public sealed class Cpu6
         SetRegPair(RT, PC);
         PushB(svc);
         flags = 0;
-        mmuMap = 0;
+        SelectMap(0, "svc", curPc);
         PC = 0x0100;
     }
     string ReadCvitMemoryString(ushort p, int max = 256)
@@ -2165,7 +2201,7 @@ public sealed class Cpu6
         PC = RegPair(RT);
         SetRegPair(RT, callerX);
         ipl = (byte)(callerStatus >> 4);
-        mmuMap = callerContext & 7;
+        SelectMap(callerContext & 7, "rsv", curPc);
     }
     void DebugOut(string s) { foreach (char ch in s) Write8(0xF201, ch); }
     void CedDisplayOut(string s)
@@ -2780,7 +2816,7 @@ public sealed class Cpu6
         for (int i = 0; i < length; i++) Write8((ushort)(dest + i), Read8((ushort)(source + i)));
     }
     // 0x2E PageTable (MMU page file) instructions: 2E ssssmmnn, per the Centurion wiki (OpC_20-2F).
-    // Page tables are stored (8 maps x 32 one-byte entries) but address translation is not modelled yet.
+    // Map-major page table: 8 maps x 32 one-byte entries.
     public readonly byte[] pageTable = InitPageTable();
     static byte[] InitPageTable()
     {
@@ -3482,6 +3518,7 @@ public sealed class Cpu6
             string first16 = read && imageOffset >= 0 && imageOffset < image.Length ? BitConverter.ToString(image, imageOffset, Math.Min(16, Math.Min(HawkSectorSize, image.Length - imageOffset))).Replace("-", " ") : "";
             Console.Error.WriteLine($"Hawk {operation.ToString().ToUpperInvariant()} unit={unit} cyl={cylinder} head={head} sector={sector} addr=${hawkSectorAddress:X4} bytes={count} dma=${dmaAddr:X4} raw_offset={imageOffset} stride={HawkSectorStride} first16={first16}");
         }
+        MmuTrace.DmaStart(mmuMap, dmaMap, dmaAddr, count, curPc);
         byte[] verify = operation == HawkOperation.Verify ? new byte[Math.Min(count, HawkSectorSize)] : null;
         int remaining = count;
         while (remaining > 0)
@@ -3578,6 +3615,11 @@ public sealed class Cpu6
             int count = Math.Min(length, 0x800 - (logical & 0x7FF));
             if (physical < 0x100 || physical + count > Math.Min(RamBytes, 0x3F000))
                 throw new InvalidOperationException($"DMA map {dmaMap} addresses unavailable RAM at ${physical:X5}");
+            if (MmuTrace.Enabled)
+            {
+                if (fromDevice) MmuTrace.Write(pageTable, dmaMap, logical, count, curPc);
+                else MmuTrace.Touch(dmaMap, logical, "read", curPc);
+            }
             if (fromDevice) LoadPhysicalRam(device, deviceOffset, physical, count, writeEvenParity);
             else Buffer.BlockCopy(mem, physical, device, deviceOffset, count);
             dmaAddr = (ushort)(dmaAddr + count);
@@ -3600,6 +3642,7 @@ public sealed class Cpu6
         if (count <= 0) count = 1;
         if (dmaAddr + count > 65536) throw new InvalidOperationException("FFC command DMA crosses memory end");
         ffcCommandBuffer = new byte[count];
+        MmuTrace.DmaStart(mmuMap, dmaMap, dmaAddr, count, curPc);
         CopyDma(ffcCommandBuffer, 0, count, fromDevice: false);
         if (FloppyTrace) Console.Error.WriteLine($"FFC CMDBUF dma=${dmaAddr:X4} count={count} bytes={BitConverter.ToString(ffcCommandBuffer).Replace("-", " ")}");
     }
@@ -3653,6 +3696,7 @@ public sealed class Cpu6
                 : $"track={track:D2} head={head} sector={sector:D2} disk6=${(track * FloppySectorsPerTrack + sector):X4}";
             Console.Error.WriteLine($"FFC {(read ? "READ" : "WRITE")} unit={unit} {addr} bytes={bytes} dma=${dmaAddr:X4} raw_offset={imageOffset} first16={first16}");
         }
+        MmuTrace.DmaStart(mmuMap, dmaMap, dmaAddr, bytes, curPc);
         CopyDma(floppyImage, imageOffset, bytes, read);
         if (!read) SaveFloppy();
         floppyUnit = (byte)unit; floppyTrack = (byte)track; floppySector = (byte)sector; floppyHead = (byte)head; floppyStatus = 1;
@@ -3668,6 +3712,7 @@ public sealed class Cpu6
         if (imageOffset + FloppySectorSize > floppyImage.Length) throw new InvalidOperationException("floppy image is too small for requested sector");
         int count = dmaCount == 0 ? FloppySectorSize : Math.Min(dmaCount, (ushort)FloppySectorSize);
         if (dmaAddr + count > 65536) throw new InvalidOperationException("floppy DMA transfer crosses memory end");
+        MmuTrace.DmaStart(mmuMap, dmaMap, dmaAddr, count, curPc);
         CopyDma(floppyImage, imageOffset, count, read);
         if (!read) SaveFloppy();
     }
